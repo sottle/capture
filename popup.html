@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sottle Capture</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="title-group">
+        <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true" style="flex-shrink:0">
+          <path d="M25.5 22 V26.5 L15 38 V49.5 A7 7 0 0 0 22 56.5 H42 A7 7 0 0 0 49 49.5 V38 L38.5 26.5 V22" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M24 47.5 L32 40.5 L40 47.5" stroke="currentColor" stroke-opacity="0.48" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="24" cy="47.5" r="3.2" fill="currentColor"/><circle cx="32" cy="40.5" r="3.4" fill="currentColor"/><circle cx="40" cy="47.5" r="3.2" fill="currentColor"/>
+          <path d="M 32 5 Q 34 11.5 40.5 13.5 Q 34 15.5 32 22 Q 30 15.5 23.5 13.5 Q 30 11.5 32 5 Z" fill="#32d74b"/>
+          <circle cx="20.8" cy="15.5" r="2.5" fill="currentColor"/><circle cx="43.8" cy="10.5" r="2.8" fill="#32d74b"/>
+        </svg>
+        <span class="title">Sottle</span>
+        <span id="bridgeBadge" class="badge muted">Checking…</span>
+      </div>
+      <div class="header-right">
+        <button id="toggleTokenBtn" class="link-btn hidden" title="Change pairing token">Token</button>
+        <span id="versionLabel" class="mono muted">v0.7.7</span>
+      </div>
+    </header>
+
+    <!-- Extension Update Banner (shown only when Sottle bundles a newer extension version) -->
+    <div id="updateBanner" class="update-banner hidden">
+      <span id="updateBannerText">Update available</span>
+      <button id="openExtensionsBtn" class="btn compact">Reload ↗</button>
+    </div>
+
+    <!-- Paper One-Click Save Card (shown only on arXiv / ar5iv / HF Papers tabs) -->
+    <div id="paperDivider" class="divider hidden"></div>
+    <section id="paperSection" class="section paper-section hidden">
+      <div class="row between">
+        <span class="label">ARXIV PAPER</span>
+        <span id="paperIdBadge" class="badge muted">arXiv</span>
+      </div>
+      <div id="paperTitle" class="paper-title">Paper</div>
+      <button id="savePaperBtn" class="btn primary full-width">Save Paper to Sottle</button>
+    </section>
+
+    <!-- Pairing Token Section (auto-hides once connected; click "Token" in header to edit) -->
+    <div id="tokenDivider" class="divider"></div>
+    <section id="tokenSection" class="section">
+      <div class="row between">
+        <label class="label" for="tokenInput">PAIRING TOKEN</label>
+        <span class="hint">Settings → Sources → X</span>
+      </div>
+      <div class="row gap-6">
+        <input id="tokenInput" type="password" placeholder="Paste Sottle pairing token…" autocomplete="off" />
+        <button id="saveTokenBtn" class="btn compact primary">Connect</button>
+      </div>
+    </section>
+
+    <!-- Main X Sync Section -->
+    <div id="syncDivider" class="divider"></div>
+    <section id="syncSection" class="section">
+      <div class="row between">
+        <span class="label">X SYNC</span>
+        <span id="lastSyncBadge" class="mono muted">Ready</span>
+      </div>
+
+      <button id="catchUpBtn" class="btn primary full-width">Sync Bookmarks &amp; Likes</button>
+
+      <!-- Live Background Sync Progress -->
+      <div id="catchUpBox" class="catchup-box hidden">
+        <div class="row between gap-6">
+          <span id="catchUpText" class="mono">Starting…</span>
+          <button id="stopCatchUpBtn" class="btn compact">Stop</button>
+        </div>
+      </div>
+
+      <div class="row between">
+        <span class="hint">Auto-sync</span>
+        <select id="scheduleSelect">
+          <option value="0">Off</option>
+          <option value="180">Every 3 hours</option>
+          <option value="360" selected>Every 6 hours</option>
+          <option value="1440">Daily</option>
+        </select>
+      </div>
+      <div id="scheduleMeta" class="schedule-meta mono muted"></div>
+
+      <!-- Offline Pending Queue (only visible when > 0) -->
+      <div id="queueBox" class="queue-box hidden">
+        <div class="row between">
+          <span id="queueLabel" class="mono">0 queued offline</span>
+          <button id="flushQueueBtn" class="btn compact primary">Retry</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="statusBox" class="status-box hidden"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
