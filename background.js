@@ -2,17 +2,26 @@ const BRIDGE_BASE = "http://127.0.0.1:43822";
 const ALARM_NAME = "sottle-flush-queue";
 const CATCHUP_ALARM_NAME = "sottle-auto-catchup";
 const SCHEDULED_RETRY_BACKOFF_MS = 10 * 60 * 1000; // Retry every 10 min if Sottle was offline or sleep interrupted
+const RATE_LIMIT_COOLDOWN_MS = 45 * 60 * 1000; // Cool down 45 min if X shows a rate-limit / retry error
+const CATCHUP_MAX_ITEMS_PER_PHASE = 200; // Conservative per-run cap per collection (Bookmarks / Likes)
+const MAX_HYDRATIONS_PER_RUN = 10; // Cap full-article detail navigations per burst
 const MAX_QUEUE_SIZE = 2000;
-const EXT_VERSION = chrome.runtime.getManifest().version || "0.7.7";
+const EXT_VERSION = chrome.runtime.getManifest().version || "0.8.0";
 
-function withSyncParam(rawUrl) {
-  try {
-    const u = new URL(rawUrl);
-    u.searchParams.set("sottle_sync", String(Date.now()));
-    return u.toString();
-  } catch {
-    return rawUrl;
-  }
+// Background tabs created by this extension (checked by content.js via SOTTLE_IS_MANAGED_TAB
+// so URLs stay clean without any ?sottle_sync=... query parameter).
+const managedBackgroundTabIds = new Set();
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  managedBackgroundTabIds.delete(tabId);
+});
+
+function randomInt(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function randomFloat(min, max) {
+  return min + Math.random() * (max - min);
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
@@ -100,6 +109,8 @@ const DEFAULT_SETTINGS = {
   showPageToast: true,
   autoCatchUpIntervalMinutes: 360, // Default: Every 6 hours (0 = Off)
   lastCatchUpAt: null,
+  nextScheduledCatchUpAt: null,
+  rateLimitCooldownUntil: null,
   lastScheduledAttemptAt: null,
   lastScheduledSkipReason: "",
   catchUpState: DEFAULT_CATCHUP_STATE,
@@ -121,6 +132,29 @@ function bridgeHeaders(token, withJson = false) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sleepCancellable(ms) {
+  const end = Date.now() + Math.max(0, ms);
+  while (!catchUpCancelled && Date.now() < end) {
+    await sleep(Math.min(250, Math.max(0, end - Date.now())));
+  }
+}
+
+function getCooldownRemainingMs(state, now = Date.now()) {
+  const untilMs = parseTimestampMs(state?.rateLimitCooldownUntil);
+  if (untilMs === null || untilMs <= now) return 0;
+  return untilMs - now;
+}
+
+async function triggerRateLimitCooldown(reason = "rate_limit") {
+  const untilIso = new Date(Date.now() + RATE_LIMIT_COOLDOWN_MS).toISOString();
+  await chrome.storage.local.set({
+    rateLimitCooldownUntil: untilIso,
+    lastScheduledSkipReason: "Paused (X rate limit)",
+  });
+  extLog("warn", "rate-limit cooldown activated", { reason, untilIso });
+  return untilIso;
 }
 
 async function getState() {
@@ -149,7 +183,15 @@ function parseTimestampMs(iso) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function computeJitteredNextRunMs(baseMs, intervalMinutes) {
+  const intervalMs = intervalMinutes * 60 * 1000;
+  // Apply -15% .. +20% jitter so scheduled syncs never fire on exact clockwork intervals
+  const jitterFactor = randomFloat(0.85, 1.2);
+  return baseMs + Math.round(intervalMs * jitterFactor);
+}
+
 function computeScheduleStatus(state, now = Date.now()) {
+  const cooldownRemainingMs = getCooldownRemainingMs(state, now);
   const intervalMinutes = Number(state.autoCatchUpIntervalMinutes ?? 360);
   if (!Number.isFinite(intervalMinutes) || intervalMinutes < 30) {
     return {
@@ -159,13 +201,27 @@ function computeScheduleStatus(state, now = Date.now()) {
       nextRunAt: null,
       due: false,
       remainingMs: null,
-      skipReason: "",
+      cooldownRemainingMs,
+      skipReason: cooldownRemainingMs > 0 ? "Paused (X rate limit)" : "",
     };
   }
 
   const intervalMs = intervalMinutes * 60 * 1000;
   const lastRunMs = parseTimestampMs(state.lastCatchUpAt) ?? parseTimestampMs(state.lastSyncAt);
-  const nextRunMs = lastRunMs !== null ? lastRunMs + intervalMs : now;
+  const storedNextMs = parseTimestampMs(state.nextScheduledCatchUpAt);
+  let nextRunMs;
+  if (
+    storedNextMs !== null &&
+    (lastRunMs === null || (storedNextMs > lastRunMs && storedNextMs <= lastRunMs + intervalMs * 1.35))
+  ) {
+    nextRunMs = storedNextMs;
+  } else {
+    nextRunMs = lastRunMs !== null ? lastRunMs + intervalMs : now;
+  }
+
+  if (cooldownRemainingMs > 0) {
+    nextRunMs = Math.max(nextRunMs, now + cooldownRemainingMs);
+  }
   const remainingMs = Math.max(0, nextRunMs - now);
 
   return {
@@ -173,9 +229,10 @@ function computeScheduleStatus(state, now = Date.now()) {
     intervalMinutes,
     lastRunAt: lastRunMs !== null ? new Date(lastRunMs).toISOString() : null,
     nextRunAt: new Date(nextRunMs).toISOString(),
-    due: now >= nextRunMs,
+    due: cooldownRemainingMs === 0 && now >= nextRunMs,
     remainingMs,
-    skipReason: state.lastScheduledSkipReason || "",
+    cooldownRemainingMs,
+    skipReason: cooldownRemainingMs > 0 ? "Paused (X rate limit)" : state.lastScheduledSkipReason || "",
   };
 }
 
@@ -186,21 +243,39 @@ async function ensureAlarm() {
   }
 }
 
-async function syncCatchUpAlarm(explicitMinutes = null) {
+async function syncCatchUpAlarm(explicitMinutes = null, { forceRescheduleJitter = false } = {}) {
   const state = await getState();
   const minutes =
     explicitMinutes !== null ? Number(explicitMinutes) : Number(state.autoCatchUpIntervalMinutes ?? 360);
   await chrome.alarms.clear(CATCHUP_ALARM_NAME);
   if (Number.isFinite(minutes) && minutes >= 30) {
-    // Schedule based on remaining time since lastCatchUpAt — never blindly reset the countdown on restart!
-    const status = computeScheduleStatus({ ...state, autoCatchUpIntervalMinutes: minutes });
-    const delayInMinutes = status.due
-      ? 1
-      : Math.max(1, Math.ceil((status.remainingMs || 60_000) / 60_000));
+    const now = Date.now();
+    const intervalMs = minutes * 60 * 1000;
+    const lastRunMs = parseTimestampMs(state.lastCatchUpAt) ?? parseTimestampMs(state.lastSyncAt);
+    const storedNextMs = parseTimestampMs(state.nextScheduledCatchUpAt);
+
+    let nextRunMs = storedNextMs;
+    const storedValid =
+      storedNextMs !== null &&
+      (lastRunMs === null || (storedNextMs > lastRunMs && storedNextMs <= lastRunMs + intervalMs * 1.35));
+
+    if (forceRescheduleJitter || !storedValid) {
+      nextRunMs =
+        lastRunMs !== null
+          ? computeJitteredNextRunMs(lastRunMs, minutes)
+          : now + Math.round(randomFloat(1, 5) * 60 * 1000);
+      await chrome.storage.local.set({ nextScheduledCatchUpAt: new Date(nextRunMs).toISOString() });
+    }
+
+    const cooldownRemainingMs = getCooldownRemainingMs(state, now);
+    const effectiveNextMs = Math.max(nextRunMs, now + cooldownRemainingMs);
+    const remainingMs = Math.max(0, effectiveNextMs - now);
+    const delayInMinutes = remainingMs <= 0 ? 1 : Math.max(1, Math.ceil(remainingMs / 60_000));
     chrome.alarms.create(CATCHUP_ALARM_NAME, {
       delayInMinutes,
-      periodInMinutes: minutes,
     });
+  } else {
+    await chrome.storage.local.set({ nextScheduledCatchUpAt: null });
   }
 }
 
@@ -537,11 +612,13 @@ const queuedArticleIds = new Set();
 let articleHydrationActive = false;
 
 async function extractFullArticleInTab(tabId, tweet) {
-  if (!tweet || !tweet.url) return null;
-  await chrome.tabs.update(tabId, { url: withSyncParam(tweet.url) });
+  if (!tweet || !tweet.url) return { tweet: null, rateLimited: false };
+  managedBackgroundTabIds.add(tabId);
+  await chrome.tabs.update(tabId, { url: tweet.url });
   const loadRes = await waitForTabComplete(tabId, 18000);
-  if (!loadRes.ok) return null;
+  if (!loadRes.ok) return { tweet: null, rateLimited: false };
   const activeId = loadRes.tabId;
+  managedBackgroundTabIds.add(activeId);
 
   await ensureContentScriptOnTab(activeId);
   try {
@@ -551,30 +628,37 @@ async function extractFullArticleInTab(tabId, tweet) {
       previewLength: (tweet.text || "").length,
       timeoutMs: 12000,
     });
+    if (res?.rateLimited) {
+      return { tweet: null, rateLimited: true, rateLimitReason: res.rateLimitReason || "error_banner" };
+    }
     const extracted = res?.tweet;
-    if (!extracted) return null;
+    if (!extracted) return { tweet: null, rateLimited: false };
     const mergedMedia = Array.from(
       new Set([...(extracted.mediaUrls || []), ...(tweet.mediaUrls || [])])
     );
     return {
-      ...tweet,
-      ...extracted,
-      id: tweet.id,
-      url: tweet.url,
-      collection: tweet.collection || extracted.collection || "bookmark",
-      mediaUrls: mergedMedia,
-      isArticle: Boolean(tweet.isArticle || extracted.isArticle || extracted.articleMarkdown),
-      articleTitle: extracted.articleTitle || tweet.articleTitle || null,
-      articleMarkdown: extracted.articleMarkdown || tweet.articleMarkdown || null,
+      rateLimited: false,
+      tweet: {
+        ...tweet,
+        ...extracted,
+        id: tweet.id,
+        url: tweet.url,
+        collection: tweet.collection || extracted.collection || "bookmark",
+        mediaUrls: mergedMedia,
+        isArticle: Boolean(tweet.isArticle || extracted.isArticle || extracted.articleMarkdown),
+        articleTitle: extracted.articleTitle || tweet.articleTitle || null,
+        articleMarkdown: extracted.articleMarkdown || tweet.articleMarkdown || null,
+      },
     };
   } catch {
-    return null;
+    return { tweet: null, rateLimited: false };
   }
 }
 
 function scheduleArticleHydration(articles) {
   for (const art of articles || []) {
     if (!art || !art.id || !art.url || queuedArticleIds.has(art.id)) continue;
+    if (articleHydrationQueue.length >= MAX_HYDRATIONS_PER_RUN) break;
     queuedArticleIds.add(art.id);
     articleHydrationQueue.push(art);
   }
@@ -587,9 +671,10 @@ async function runStandaloneArticleHydration() {
   if (articleHydrationActive) return;
   articleHydrationActive = true;
   let tabId = null;
+  let processedInBurst = 0;
 
   try {
-    while (articleHydrationQueue.length > 0) {
+    while (articleHydrationQueue.length > 0 && processedInBurst < MAX_HYDRATIONS_PER_RUN) {
       // Yield if a full catch-up is running (avoid competing background tabs)
       if (catchUpRunning) {
         await sleep(3000);
@@ -597,6 +682,11 @@ async function runStandaloneArticleHydration() {
       }
 
       const state = await getState();
+      if (getCooldownRemainingMs(state) > 0) {
+        articleHydrationQueue.length = 0;
+        queuedArticleIds.clear();
+        break;
+      }
       const token = state.sottleToken || "";
       if (!token) break;
 
@@ -609,25 +699,40 @@ async function runStandaloneArticleHydration() {
           windowId: targetWindow.id,
         });
         tabId = tab.id;
+        managedBackgroundTabIds.add(tabId);
         extLog("info", "articleHydration created tab", { tabId, windowId: tab.windowId });
       }
 
       const next = articleHydrationQueue.shift();
       if (!next) continue;
+      let hitRateLimit = false;
       try {
-        const hydrated = await extractFullArticleInTab(tabId, next);
+        const result = await extractFullArticleInTab(tabId, next);
+        if (result?.rateLimited) {
+          hitRateLimit = true;
+          await triggerRateLimitCooldown(result.rateLimitReason);
+          articleHydrationQueue.length = 0;
+          queuedArticleIds.clear();
+          break;
+        }
+        const hydrated = result?.tweet;
         if (hydrated && (hydrated.articleMarkdown || (hydrated.text && hydrated.text.length > (next.text || "").length))) {
           await postBatchToBridge([hydrated], token);
         }
+        processedInBurst += 1;
       } catch {
         // Non-fatal: preview is already saved in Sottle
       } finally {
         queuedArticleIds.delete(next.id);
       }
-      await sleep(700);
+
+      if (!hitRateLimit && articleHydrationQueue.length > 0 && processedInBurst < MAX_HYDRATIONS_PER_RUN) {
+        await sleep(randomInt(4200, 8800));
+      }
     }
   } finally {
     if (tabId !== null) {
+      managedBackgroundTabIds.delete(tabId);
       chrome.tabs.remove(tabId).catch(() => {});
     }
     articleHydrationActive = false;
@@ -711,6 +816,10 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
     const onReplaced = (addedTabId, removedTabId) => {
       if (removedTabId === activeTabId) {
         extLog("info", "catchUp tab replaced", { removedTabId, addedTabId });
+        if (managedBackgroundTabIds.has(removedTabId)) {
+          managedBackgroundTabIds.delete(removedTabId);
+          managedBackgroundTabIds.add(addedTabId);
+        }
         activeTabId = addedTabId;
         if (catchUpTabId === removedTabId) {
           catchUpTabId = addedTabId;
@@ -767,9 +876,12 @@ async function waitForXHistoryReady(tabId, timeoutMs = 15000) {
       if (status?.isLogin) {
         return { ready: false, isLogin: true };
       }
+      if (status?.rateLimited) {
+        return { ready: false, rateLimited: true, rateLimitReason: status.rateLimitReason || "error_banner" };
+      }
       if (status && (status.articleCount > 0 || status.tabCount > 0)) {
         // Brief extra settle so first batch of articles hydrates
-        await sleep(800);
+        await sleepCancellable(randomInt(900, 1600));
         return { ready: true, status };
       }
     } catch {
@@ -855,17 +967,33 @@ async function scrollAndCollectCurrentList(
     return { added, updated, reason: "caught_up" };
   }
 
-  // Gentle human-paced instant-scroll loop (works reliably in background tabs)
-  while (!catchUpCancelled && phaseSeenIds.size < effectiveLimit && stagnantRounds < 6) {
-    const delayMs = 1350 + Math.floor(Math.random() * 850);
+  // Human-paced scroll loop: variable scroll distances, 2.2s-4.4s base cadence,
+  // and periodic 6s-12s reading pauses every 5-8 steps.
+  let stepsSinceReadingPause = 0;
+  let nextReadingPauseAfter = randomInt(5, 8);
+
+  while (!catchUpCancelled && phaseSeenIds.size < effectiveLimit && stagnantRounds < 5) {
+    const delayMs = randomInt(2200, 4400);
+    const ratio = Number(randomFloat(0.68, 1.04).toFixed(2));
     const shouldNudge = stagnantRounds >= 2;
     const step = await chrome.tabs.sendMessage(tabId, {
       type: "SOTTLE_SCROLL_STEP",
       delayMs,
-      ratio: 0.9,
+      ratio,
       collection: target,
       nudge: shouldNudge,
     });
+
+    if (step?.rateLimited) {
+      stopReason = "rate_limited";
+      return {
+        added,
+        updated,
+        reason: stopReason,
+        rateLimited: true,
+        rateLimitReason: step.rateLimitReason || "error_banner",
+      };
+    }
 
     const outcome = await processBatch(step?.tweets || []);
     if (outcome.hitEarlyStop) {
@@ -881,6 +1009,18 @@ async function scrollAndCollectCurrentList(
     } else {
       stagnantRounds += step?.isLoading ? 0.5 : 1;
     }
+
+    stepsSinceReadingPause += 1;
+    if (
+      !catchUpCancelled &&
+      phaseSeenIds.size < effectiveLimit &&
+      stagnantRounds < 5 &&
+      stepsSinceReadingPause >= nextReadingPauseAfter
+    ) {
+      stepsSinceReadingPause = 0;
+      nextReadingPauseAfter = randomInt(5, 8);
+      await sleepCancellable(randomInt(6000, 12000));
+    }
   }
 
   if (phaseSeenIds.size >= effectiveLimit) {
@@ -889,7 +1029,7 @@ async function scrollAndCollectCurrentList(
     stopReason = "stopped";
   }
 
-  return { added, updated, reason: stopReason };
+  return { added, updated, reason: stopReason, rateLimited: false };
 }
 
 async function runCatchUpPhase(
@@ -917,10 +1057,13 @@ async function runCatchUpPhase(
     switched = Boolean(switchRes?.switched);
 
     if (!switched && switchRes?.fallbackUrl) {
-      await chrome.tabs.update(tabId, { url: withSyncParam(switchRes.fallbackUrl) });
+      await chrome.tabs.update(tabId, { url: switchRes.fallbackUrl });
       const loadRes = await waitForTabComplete(tabId, 18000);
       if (!loadRes.ok) return { added: 0, updated: 0, scanned: 0, reason: "closed", skipped: true };
-      await waitForXHistoryReady(loadRes.tabId, 10000);
+      const ready = await waitForXHistoryReady(loadRes.tabId, 10000);
+      if (ready?.rateLimited) {
+        return { added: 0, updated: 0, scanned: 0, reason: "rate_limited", rateLimited: true, rateLimitReason: ready.rateLimitReason };
+      }
       await ensureContentScriptOnTab(loadRes.tabId);
       switched = true;
     }
@@ -929,10 +1072,13 @@ async function runCatchUpPhase(
     // Fallback for Bookmarks: navigate directly to /i/bookmarks if /i/history messaging failed
     if (target === "bookmark" && !catchUpCancelled) {
       try {
-        await chrome.tabs.update(tabId, { url: withSyncParam("https://x.com/i/bookmarks") });
+        await chrome.tabs.update(tabId, { url: "https://x.com/i/bookmarks" });
         const loadRes = await waitForTabComplete(tabId, 18000);
         if (loadRes.ok && !catchUpCancelled) {
-          await waitForXHistoryReady(loadRes.tabId, 12000);
+          const ready = await waitForXHistoryReady(loadRes.tabId, 12000);
+          if (ready?.rateLimited) {
+            return { added: 0, updated: 0, scanned: 0, reason: "rate_limited", rateLimited: true, rateLimitReason: ready.rateLimitReason };
+          }
           await ensureContentScriptOnTab(loadRes.tabId);
           switched = true;
           switchError = "";
@@ -950,9 +1096,11 @@ async function runCatchUpPhase(
   let phaseAdded = 0;
   let phaseUpdated = 0;
   let stopReason = "end";
+  let rateLimited = false;
+  let rateLimitReason = "";
 
   if (switched) {
-    await sleep(1100);
+    await sleepCancellable(randomInt(1500, 2800));
     const firstPass = await scrollAndCollectCurrentList(
       tabId,
       target,
@@ -965,68 +1113,55 @@ async function runCatchUpPhase(
     phaseAdded += firstPass.added;
     phaseUpdated += firstPass.updated;
     stopReason = firstPass.reason;
+    rateLimited = Boolean(firstPass.rateLimited);
+    rateLimitReason = firstPass.rateLimitReason || "";
   }
 
-  // For full manual backfill on Likes: also check profile /<username>/likes in case /i/history truncates older likes
-  if (
-    target === "like" &&
-    !stopAtExisting &&
-    !catchUpCancelled &&
-    profileLikesUrl &&
-    phaseSeenIds.size < effectiveLimit
-  ) {
-    try {
-      await saveCatchUpState({ message: "Checking profile Likes archive…" });
-      await chrome.tabs.update(tabId, { url: withSyncParam(profileLikesUrl) });
-      const loadRes = await waitForTabComplete(tabId, 18000);
-      if (loadRes.ok && !catchUpCancelled) {
-        const ready = await waitForXHistoryReady(loadRes.tabId, 12000);
-        const landedPath = ready?.status?.pathname || "";
-        // Only run if X actually stayed on /<username>/likes (didn't redirect right back to /i/history)
-        if (ready.ready && landedPath.includes("/likes")) {
-          const secondPass = await scrollAndCollectCurrentList(
-            tabId,
-            "like",
-            "Profile Likes",
-            token,
-            effectiveLimit,
-            phaseSeenIds,
-            { stopAtExisting: false, collectedArticles }
-          );
-          phaseAdded += secondPass.added;
-          phaseUpdated += secondPass.updated;
-          stopReason = secondPass.reason;
-        }
-      }
-    } catch {
-      // Non-fatal fallback
-    }
-  }
-
-  return { added: phaseAdded, updated: phaseUpdated, scanned: phaseSeenIds.size, reason: stopReason };
+  return {
+    added: phaseAdded,
+    updated: phaseUpdated,
+    scanned: phaseSeenIds.size,
+    reason: stopReason,
+    rateLimited,
+    rateLimitReason,
+  };
 }
 
 async function startBackgroundCatchUp({ reason = "manual" } = {}) {
   if (catchUpRunning) {
-    // If a scheduled incremental run is already in progress and the user clicks manual sync,
-    // upgrade it to a full scan instead of silently dropping their click!
-    if (reason === "manual") {
-      catchUpStopAtExisting = false;
-    }
     return { ok: true, alreadyRunning: true, state: liveCatchUpState };
   }
 
   const state = await getState();
   const token = state.sottleToken || "";
-  const limit = 2000;
-  const stopAtExisting = reason === "scheduled";
-  catchUpStopAtExisting = stopAtExisting;
+  const limit = CATCHUP_MAX_ITEMS_PER_PHASE;
+  // Both scheduled and manual catch-up use incremental early-stop to avoid deep archive bursts
+  const stopAtExisting = true;
+  catchUpStopAtExisting = true;
+
+  const cooldownRemainingMs = getCooldownRemainingMs(state);
+  if (cooldownRemainingMs > 0) {
+    const minsLeft = Math.max(1, Math.ceil(cooldownRemainingMs / 60000));
+    if (reason === "scheduled") {
+      await chrome.storage.local.set({ lastScheduledSkipReason: "Paused (X rate limit)" });
+      return { ok: false, skipped: "rate_limit_cooldown" };
+    }
+    await saveCatchUpState({
+      ...DEFAULT_CATCHUP_STATE,
+      running: false,
+      reason,
+      error: `Cooling down (${minsLeft}m left) after X asked to slow down.`,
+      finishedAt: new Date().toISOString(),
+    });
+    return { ok: false, error: "rate_limit_cooldown" };
+  }
 
   const targetWindow = await getTargetNormalWindow();
   const allWindows = await chrome.windows.getAll({}).catch(() => []);
   extLog("info", "catchUp start", {
     reason,
     stopAtExisting,
+    limit,
     targetWindow: targetWindow
       ? { id: targetWindow.id, type: targetWindow.type, state: targetWindow.state, focused: targetWindow.focused }
       : null,
@@ -1102,7 +1237,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
   let ownsCatchUpWindowId = null;
 
   try {
-    const historyUrl = withSyncParam("https://x.com/i/history");
+    const historyUrl = "https://x.com/i/history";
     const createProps = {
       url: historyUrl,
       active: false,
@@ -1114,6 +1249,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     if (!bgTab || typeof bgTab.id !== "number") {
       throw new Error("Could not create background tab.");
     }
+    managedBackgroundTabIds.add(bgTab.id);
     extLog("info", "catchUp created tab", {
       tabId: bgTab.id,
       windowId: bgTab.windowId,
@@ -1125,6 +1261,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
 
     let loadRes = await waitForTabComplete(catchUpTabId, 20000);
     catchUpTabId = loadRes.tabId;
+    managedBackgroundTabIds.add(catchUpTabId);
 
     // Tier 2 fallback: if a duplicate-tab closer or browser deduplicator killed the new tab,
     // retry in an isolated unfocused popup window so it never collides with existing tabs.
@@ -1133,7 +1270,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       catchUpTabId = null;
       try {
         const win = await chrome.windows.create({
-          url: withSyncParam("https://x.com/i/history"),
+          url: "https://x.com/i/history",
           type: "popup",
           focused: false,
           width: 1080,
@@ -1144,9 +1281,11 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
           ownsCatchUpWindowId = win.id;
           ownsCatchUpTab = true;
           catchUpTabId = winTab.id;
+          managedBackgroundTabIds.add(catchUpTabId);
           extLog("info", "catchUp created isolated window", { windowId: win.id, tabId: winTab.id });
           loadRes = await waitForTabComplete(catchUpTabId, 20000);
           catchUpTabId = loadRes.tabId;
+          managedBackgroundTabIds.add(catchUpTabId);
         }
       } catch (winErr) {
         extLog("error", "catchUp isolated window fallback failed", { error: winErr?.message });
@@ -1179,6 +1318,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     extLog("info", "catchUp ready check", {
       ready: ready.ready,
       isLogin: Boolean(ready.isLogin),
+      rateLimited: Boolean(ready.rateLimited),
       timedOut: Boolean(ready.timedOut),
       pathname: ready.status?.pathname || null,
       articleCount: ready.status?.articleCount ?? null,
@@ -1190,9 +1330,16 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     if (ready.isLogin) {
       throw new Error("Please sign in to x.com in Chrome first.");
     }
+    if (ready.rateLimited) {
+      await triggerRateLimitCooldown(ready.rateLimitReason);
+      await syncCatchUpAlarm();
+      throw new Error("Paused for 45m — X asked to slow down.");
+    }
 
     const profileLikesUrl = ready?.status?.profileLikesUrl || null;
     const articlesToHydrate = [];
+    let hitRateLimit = false;
+    let rateLimitReason = "";
 
     const bookmarkReport = await runCatchUpPhase(catchUpTabId, "bookmark", token, limit, {
       stopAtExisting,
@@ -1201,9 +1348,17 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     totalAdded += bookmarkReport.added;
     totalUpdated += bookmarkReport.updated;
     totalScanned += bookmarkReport.scanned;
+    if (bookmarkReport.rateLimited) {
+      hitRateLimit = true;
+      rateLimitReason = bookmarkReport.rateLimitReason || "error_banner";
+    }
 
     let likeReport = { added: 0, updated: 0, scanned: 0, reason: "skipped" };
-    if (!catchUpCancelled) {
+    if (!catchUpCancelled && !hitRateLimit) {
+      // Natural pause before switching from Bookmarks to Likes
+      await sleepCancellable(randomInt(3200, 6200));
+    }
+    if (!catchUpCancelled && !hitRateLimit) {
       likeReport = await runCatchUpPhase(catchUpTabId, "like", token, limit, {
         stopAtExisting,
         profileLikesUrl,
@@ -1212,15 +1367,23 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       totalAdded += likeReport.added;
       totalUpdated += likeReport.updated;
       totalScanned += likeReport.scanned;
+      if (likeReport.rateLimited) {
+        hitRateLimit = true;
+        rateLimitReason = likeReport.rateLimitReason || "error_banner";
+      }
     }
 
     // Reuse the owned background tab (or a dedicated tab if reusing user's history tab) to hydrate X Articles
+    // Capped at MAX_HYDRATIONS_PER_RUN with 4s-9s randomized pacing between detail pages.
     let hydratedArticles = 0;
-    if (!catchUpCancelled && articlesToHydrate.length > 0) {
+    const hydrationBatch = articlesToHydrate.slice(0, MAX_HYDRATIONS_PER_RUN);
+    const deferredArticles = Math.max(0, articlesToHydrate.length - hydrationBatch.length);
+    if (!catchUpCancelled && !hitRateLimit && hydrationBatch.length > 0) {
+      await sleepCancellable(randomInt(2500, 4800));
       let articleTabId = ownsCatchUpTab ? catchUpTabId : null;
       let ownsArticleTab = false;
       try {
-        if (articleTabId === null) {
+        if (articleTabId === null && !catchUpCancelled) {
           const artWin = await chrome.windows.create({
             url: "about:blank",
             type: "popup",
@@ -1230,17 +1393,24 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
           });
           articleTabId = artWin?.tabs?.[0]?.id ?? null;
           ownsArticleTab = articleTabId !== null;
+          if (articleTabId !== null) managedBackgroundTabIds.add(articleTabId);
         }
         if (articleTabId !== null) {
-          for (let i = 0; i < articlesToHydrate.length; i += 1) {
-            if (catchUpCancelled) break;
-            const art = articlesToHydrate[i];
+          for (let i = 0; i < hydrationBatch.length; i += 1) {
+            if (catchUpCancelled || hitRateLimit) break;
+            const art = hydrationBatch[i];
             await saveCatchUpState({
               phase: "articles",
-              message: `Reading article ${i + 1}/${articlesToHydrate.length}…`,
+              message: `Reading article ${i + 1}/${hydrationBatch.length}…`,
             });
             try {
-              const hydrated = await extractFullArticleInTab(articleTabId, art);
+              const result = await extractFullArticleInTab(articleTabId, art);
+              if (result?.rateLimited) {
+                hitRateLimit = true;
+                rateLimitReason = result.rateLimitReason || "error_banner";
+                break;
+              }
+              const hydrated = result?.tweet;
               extLog("info", "catchUp post hydrated", {
                 id: art.id,
                 isArticle: Boolean(hydrated?.isArticle),
@@ -1255,14 +1425,36 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
             } catch (artErr) {
               extLog("error", "catchUp post hydration failed", { id: art.id, error: artErr?.message });
             }
-            await sleep(600);
+            if (i + 1 < hydrationBatch.length && !catchUpCancelled && !hitRateLimit) {
+              await sleepCancellable(randomInt(4200, 9000));
+            }
           }
         }
       } finally {
         if (ownsArticleTab && articleTabId !== null) {
+          managedBackgroundTabIds.delete(articleTabId);
           chrome.tabs.remove(articleTabId).catch(() => {});
         }
       }
+    }
+
+    if (hitRateLimit) {
+      await triggerRateLimitCooldown(rateLimitReason);
+      await syncCatchUpAlarm();
+      const nowIso = new Date().toISOString();
+      const savedNote = totalAdded > 0 ? ` (+${totalAdded} saved first)` : "";
+      await saveCatchUpState({
+        running: false,
+        phase: "cooldown",
+        message: "",
+        scanned: totalScanned,
+        added: totalAdded,
+        updated: totalUpdated,
+        error: `Paused for 45m — X asked to slow down${savedNote}.`,
+        finishedAt: nowIso,
+      });
+      await flushExtensionLogs();
+      return { ok: false, rateLimited: true, added: totalAdded, updated: totalUpdated, scanned: totalScanned };
     }
 
     const nowIso = new Date().toISOString();
@@ -1273,7 +1465,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       : "Up to date";
 
     const fmtReason = (r) =>
-      r === "limit" ? `limit ${limit}` : r === "caught_up" ? "caught up" : r === "end" ? "end" : r;
+      r === "limit" ? `cap ${limit}` : r === "caught_up" ? "caught up" : r === "end" ? "end" : r;
     const articleNote = hydratedArticles > 0 ? ` · ${hydratedArticles} article${hydratedArticles === 1 ? "" : "s"} read` : "";
     const detailNote = `Bookmarks ${bookmarkReport.scanned} (${fmtReason(bookmarkReport.reason)}) · Likes ${likeReport.scanned} (${fmtReason(likeReport.reason)})${articleNote}`;
 
@@ -1281,12 +1473,13 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       lastSyncSummary: summary,
       lastSyncAt: nowIso,
       lastScheduledSkipReason: "",
+      rateLimitCooldownUntil: null,
     };
     if (!catchUpCancelled) {
       storagePatch.lastCatchUpAt = nowIso;
     }
     await chrome.storage.local.set(storagePatch);
-    await syncCatchUpAlarm();
+    await syncCatchUpAlarm(null, { forceRescheduleJitter: !catchUpCancelled });
 
     await saveCatchUpState({
       running: false,
@@ -1308,6 +1501,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       totalUpdated,
       totalScanned,
       hydratedArticles,
+      deferredArticles,
       bookmarkReason: bookmarkReport.reason,
       likeReason: likeReport.reason,
     });
@@ -1340,6 +1534,9 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
   } finally {
     const tabToClose = ownsCatchUpTab ? catchUpTabId : null;
     const winToClose = ownsCatchUpWindowId;
+    if (catchUpTabId !== null) {
+      managedBackgroundTabIds.delete(catchUpTabId);
+    }
     catchUpTabId = null;
     catchUpRunning = false;
     catchUpCancelled = false;
@@ -1355,7 +1552,13 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
 
 // MARK: - Runtime Messages
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "SOTTLE_IS_MANAGED_TAB") {
+    const tabId = sender?.tab?.id;
+    sendResponse({ managed: Boolean(typeof tabId === "number" && managedBackgroundTabIds.has(tabId)) });
+    return false;
+  }
+
   if (msg.type === "SOTTLE_ENQUEUE_TWEETS") {
     enqueueTweets(msg.tweets, { skipIfExisting: Boolean(msg.skipIfExisting) })
       .then((res) => sendResponse(res))
@@ -1419,7 +1622,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const minutes = Number(msg.minutes ?? 0);
     chrome.storage.local
       .set({ autoCatchUpIntervalMinutes: minutes, lastScheduledSkipReason: "" })
-      .then(() => syncCatchUpAlarm(minutes))
+      .then(() => syncCatchUpAlarm(minutes, { forceRescheduleJitter: true }))
       .then(async () => {
         const s = await getState();
         sendResponse({ ok: true, minutes, schedule: computeScheduleStatus(s) });

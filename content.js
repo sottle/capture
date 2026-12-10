@@ -1,9 +1,9 @@
 (() => {
   const EXT_VERSION = (() => {
     try {
-      return chrome?.runtime?.getManifest?.().version || "0.7.7";
+      return chrome?.runtime?.getManifest?.().version || "0.8.0";
     } catch {
-      return "0.7.7";
+      return "0.8.0";
     }
   })();
 
@@ -1069,12 +1069,64 @@
   // Tracked by `${collection}:${id}` and marked ONLY after confirmed sync/already_saved.
   const syncedPassiveKeys = new Set();
   const inFlightPassiveKeys = new Set();
-  let passiveScanSuppressed = window.location.search.includes("sottle_sync="); // Disabled on background tabs driven by catch-up / article hydration
+  let passiveScanSuppressed = false;
+  let managedTabCheckResolved = false;
   let throttleTimer = null;
   let scrollSettleTimer = null;
   let routeRetryTimer = null;
   let lastPageKey = `${window.location.pathname}|${detectPageCollection() || ""}`;
   let authWarningShownOnKey = "";
+
+  // Ask background if this tab was opened for automated catch-up / article hydration
+  // (avoids polluting X URLs with custom query params like ?sottle_sync=...)
+  safeSendMessage({ type: "SOTTLE_IS_MANAGED_TAB" }, (res) => {
+    managedTabCheckResolved = true;
+    if (res?.managed) {
+      passiveScanSuppressed = true;
+    }
+  });
+
+  function detectRateLimitOrError() {
+    const pathname = window.location.pathname.toLowerCase();
+    if (
+      pathname.includes("/account/access") ||
+      pathname.includes("/i/flow/consent") ||
+      pathname.includes("/account/suspended")
+    ) {
+      return { blocked: true, reason: "account_check" };
+    }
+
+    const main = document.querySelector("main") || document.body;
+    if (!main) return { blocked: false, reason: "" };
+
+    // Only inspect UI chrome outside tweet articles so posts mentioning "rate limit" never trigger false positives
+    for (const btn of main.querySelectorAll('button, [role="button"]')) {
+      if (btn.closest('article[data-testid="tweet"]')) continue;
+      const t = (btn.textContent || "").trim().toLowerCase();
+      if (t === "retry" || t === "try again" || t === "重试" || t === "再试一次") {
+        return { blocked: true, reason: "retry_prompt" };
+      }
+    }
+
+    for (const el of main.querySelectorAll('span, div[dir="ltr"], div[dir="auto"]')) {
+      if (el.closest('article[data-testid="tweet"]')) continue;
+      if (el.children.length > 2) continue;
+      const t = (el.textContent || "").trim().toLowerCase();
+      if (!t || t.length > 140) continue;
+      if (
+        t.includes("rate limit exceeded") ||
+        t.includes("something went wrong") ||
+        t.includes("try reloading") ||
+        t.includes("temporarily limited") ||
+        t.includes("出错了") ||
+        t.includes("达到限制")
+      ) {
+        return { blocked: true, reason: "error_banner" };
+      }
+    }
+
+    return { blocked: false, reason: "" };
+  }
 
   function currentPageKey() {
     return `${window.location.pathname}|${detectPageCollection() || ""}`;
@@ -1220,8 +1272,12 @@
 
   // Initial sweeps if landed directly on /bookmarks or /likes
   if (detectPageCollection()) {
-    setTimeout(() => runPassiveScan(), 450);
-    setTimeout(() => runPassiveScan(), 1800);
+    setTimeout(() => {
+      if (managedTabCheckResolved && !passiveScanSuppressed) runPassiveScan();
+    }, 550);
+    setTimeout(() => {
+      if (!passiveScanSuppressed) runPassiveScan();
+    }, 1800);
   }
 
   // 3. Manual popup helpers & rescan trigger
@@ -1288,23 +1344,28 @@
       passiveScanSuppressed = true;
       const beforeY = window.scrollY;
       const beforeHeight = document.documentElement.scrollHeight;
-      const delayMs = typeof msg.delayMs === "number" ? Math.max(500, Math.min(4500, msg.delayMs)) : 1200;
-      const ratio = typeof msg.ratio === "number" ? msg.ratio : 0.9;
+      const delayMs = typeof msg.delayMs === "number" ? Math.max(800, Math.min(12000, msg.delayMs)) : 2600;
+      const ratio = typeof msg.ratio === "number" ? Math.max(0.55, Math.min(1.15, msg.ratio)) : 0.85;
       const explicitCol = msg.collection || null;
       const nudge = Boolean(msg.nudge);
 
-      // If X showed a transient "Retry" button inside main timeline, click it
-      const tryClickRetry = () => {
-        for (const btn of document.querySelectorAll('main button, main [role="button"]')) {
-          if (btn.closest('article[data-testid="tweet"]')) continue;
-          const t = (btn.textContent || "").trim().toLowerCase();
-          if (t === "retry" || t === "try again" || t === "重试" || t === "再试一次") {
-            btn.click();
-            return true;
-          }
-        }
-        return false;
-      };
+      // Abort immediately if X displays a rate-limit / retry error banner — never hammer Retry
+      const preCheck = detectRateLimitOrError();
+      if (preCheck.blocked) {
+        sendResponse({
+          ok: true,
+          moved: false,
+          atBottom: false,
+          isLoading: false,
+          rateLimited: true,
+          rateLimitReason: preCheck.reason,
+          scrollY: window.scrollY,
+          scrollHeight: beforeHeight,
+          collection: explicitCol || detectPageCollection() || "like",
+          tweets: [],
+        });
+        return true;
+      }
 
       const snapshotIds = () => {
         const ids = [];
@@ -1315,22 +1376,38 @@
       };
       const beforeSnapshot = snapshotIds();
 
-      const stepPx = Math.max(620, Math.round((window.innerHeight || 900) * ratio));
-      // Use instant scroll + synthetic scroll event so Chrome NEVER freezes scrolling in background tabs
+      const jitterPx = Math.floor((Math.random() - 0.5) * 110);
+      const stepPx = Math.max(480, Math.round((window.innerHeight || 900) * ratio) + jitterPx);
+
+      // Perform scroll with slight natural variance; instant scroll works reliably in background tabs
       if (nudge) {
-        tryClickRetry();
-        window.scrollTo({ top: Math.max(0, beforeY - 320), behavior: "instant" });
-        window.dispatchEvent(new Event("scroll"));
+        const backPx = 180 + Math.floor(Math.random() * 200);
+        window.scrollTo({ top: Math.max(0, beforeY - backPx), behavior: "instant" });
         setTimeout(() => {
           window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
-          window.dispatchEvent(new Event("scroll"));
-        }, 200);
+        }, 280 + Math.floor(Math.random() * 260));
       } else {
         window.scrollTo({ top: beforeY + stepPx, behavior: "instant" });
-        window.dispatchEvent(new Event("scroll"));
       }
 
       const collectAndRespond = () => {
+        const postCheck = detectRateLimitOrError();
+        if (postCheck.blocked) {
+          sendResponse({
+            ok: true,
+            moved: false,
+            atBottom: false,
+            isLoading: false,
+            rateLimited: true,
+            rateLimitReason: postCheck.reason,
+            scrollY: window.scrollY,
+            scrollHeight: document.documentElement.scrollHeight,
+            collection: explicitCol || detectPageCollection() || "like",
+            tweets: [],
+          });
+          return;
+        }
+
         const map = new Map();
         const col = explicitCol || detectPageCollection();
         for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
@@ -1349,6 +1426,8 @@
           moved,
           atBottom,
           isLoading,
+          rateLimited: false,
+          rateLimitReason: "",
           scrollY: window.scrollY,
           scrollHeight,
           collection: col || "like",
@@ -1356,10 +1435,15 @@
         });
       };
 
-      // Wait at least delayMs, then if X is still loading or DOM hasn't changed yet, wait up to +3000ms
+      // Wait at least delayMs, then if X is still loading or DOM hasn't changed yet, wait up to +3500ms
       setTimeout(() => {
-        const extraDeadline = Date.now() + 3000;
+        const extraDeadline = Date.now() + 3500;
         const waitForRender = () => {
+          const errNow = detectRateLimitOrError();
+          if (errNow.blocked) {
+            collectAndRespond();
+            return;
+          }
           const changed = snapshotIds() !== beforeSnapshot || document.documentElement.scrollHeight > beforeHeight + 20;
           const isLoading = Boolean(document.querySelector('main [role="progressbar"]'));
           if ((changed && !isLoading) || Date.now() >= extraDeadline) {
@@ -1455,6 +1539,17 @@
       const deadline = startedAt + timeoutMs;
 
       const tryExtract = () => {
+        const errCheck = detectRateLimitOrError();
+        if (errCheck.blocked) {
+          sendResponse({
+            ok: false,
+            tweet: null,
+            rateLimited: true,
+            rateLimitReason: errCheck.reason,
+          });
+          return;
+        }
+
         const parsed = parseCurrentArticlePage(explicitCollection);
         const hasFullArticle = Boolean(parsed?.articleMarkdown && parsed.articleMarkdown.length >= 40);
         const hasExpandedNoteTweet = Boolean(
@@ -1508,9 +1603,12 @@
         profileHref && /^\/[A-Za-z0-9_]{1,30}$/.test(profileHref)
           ? `https://x.com${profileHref}/likes`
           : null;
+      const errCheck = detectRateLimitOrError();
       sendResponse({
         ok: true,
         isLogin,
+        rateLimited: errCheck.blocked,
+        rateLimitReason: errCheck.reason,
         pathname,
         profileLikesUrl,
         collection: detectPageCollection() || (isHistoryPage() ? "history" : "timeline"),

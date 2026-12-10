@@ -1,5 +1,5 @@
 const BRIDGE_BASE = "http://127.0.0.1:43822";
-const EXT_VERSION = chrome.runtime.getManifest().version || "0.7.7";
+const EXT_VERSION = chrome.runtime.getManifest().version || "0.8.0";
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
   const controller = new AbortController();
@@ -134,6 +134,10 @@ function formatDurationShort(ms) {
 
 function renderScheduleMeta(schedule) {
   if (!el.scheduleMeta) return;
+  if (schedule?.cooldownRemainingMs > 0) {
+    el.scheduleMeta.textContent = `Cooling down · ${formatDurationShort(schedule.cooldownRemainingMs)} left`;
+    return;
+  }
   if (!schedule || !schedule.enabled) {
     el.scheduleMeta.textContent = "Manual sync only";
     return;
@@ -372,7 +376,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.pendingQueue || changes.lastSyncSummary) {
     refreshQueueUI();
   }
-  if (changes.lastCatchUpAt || changes.lastScheduledSkipReason || changes.autoCatchUpIntervalMinutes) {
+  if (
+    changes.lastCatchUpAt ||
+    changes.lastScheduledSkipReason ||
+    changes.autoCatchUpIntervalMinutes ||
+    changes.nextScheduledCatchUpAt ||
+    changes.rateLimitCooldownUntil
+  ) {
     refreshScheduleDisplay();
   }
 });

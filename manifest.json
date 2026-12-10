@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sottle Capture",
-  "version": "0.7.7",
+  "version": "0.8.0",
   "description": "Automatically syncs X posts you Like or Bookmark and saves arXiv / Hugging Face papers into your local Sottle archive.",
   "icons": {
     "16": "icons/icon-16.png",
