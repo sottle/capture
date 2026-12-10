@@ -1,0 +1,69 @@
+name: Package & Release Extension ZIP
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify extension manifest & version consistency
+        id: meta
+        run: |
+          node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const ver = manifest.version;
+            if (!/^\d+\.\d+\.\d+$/.test(ver)) throw new Error("Invalid semver in manifest.json: " + ver);
+            for (const file of ["background.js", "content.js", "popup.js", "popup.html"]) {
+              const txt = fs.readFileSync(file, "utf8");
+              if (!txt.includes(ver)) {
+                throw new Error(`Version mismatch: ${file} does not reference ${ver}`);
+              }
+            }
+            console.log("Verified Sottle Capture v" + ver);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${ver}\n`);
+          '
+
+      - name: Build clean Chrome Web Store / Sideload ZIP
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          OUT="sottle-capture-v${VERSION}.zip"
+          zip -r "$OUT" \
+            manifest.json \
+            background.js \
+            content.js \
+            popup.html \
+            popup.js \
+            popup.css \
+            icons/
+          ls -lh "$OUT"
+          shasum -a 256 "$OUT"
+
+      - name: Upload extension ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sottle-capture-v${{ steps.meta.outputs.version }}
+          path: sottle-capture-v${{ steps.meta.outputs.version }}.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          ZIP_FILE="sottle-capture-v${VERSION}.zip"
+          gh release create "$TAG" "$ZIP_FILE" \
+            --title "Sottle Capture ${TAG}" \
+            --notes "Sottle Capture browser extension ${TAG}. Load unpacked or extract \`${ZIP_FILE}\` in Chrome / Arc / Brave." \
+            --latest || gh release upload "$TAG" "$ZIP_FILE" --clobber
