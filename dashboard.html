@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sottle Capture — Dashboard</title>
+  <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <div class="app-layout">
+    <!-- Left Navigation Rail -->
+    <aside class="nav-rail">
+      <div class="rail-top">
+        <div class="brand-row">
+          <svg width="20" height="20" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <path d="M25.5 22 V26.5 L15 38 V49.5 A7 7 0 0 0 22 56.5 H42 A7 7 0 0 0 49 49.5 V38 L38.5 26.5 V22" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M24 47.5 L32 40.5 L40 47.5" stroke="currentColor" stroke-opacity="0.48" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="24" cy="47.5" r="3.2" fill="currentColor"/><circle cx="32" cy="40.5" r="3.4" fill="currentColor"/><circle cx="40" cy="47.5" r="3.2" fill="currentColor"/>
+            <path d="M 32 5 Q 34 11.5 40.5 13.5 Q 34 15.5 32 22 Q 30 15.5 23.5 13.5 Q 30 11.5 32 5 Z" fill="#32d74b"/>
+            <circle cx="20.8" cy="15.5" r="2.5" fill="currentColor"/><circle cx="43.8" cy="10.5" r="2.8" fill="#32d74b"/>
+          </svg>
+          <div>
+            <div class="brand-title">Sottle Capture</div>
+            <div id="railVersion" class="mono muted brand-ver">v1.0.0</div>
+          </div>
+        </div>
+
+        <div id="railBridgePill" class="bridge-pill">
+          <span id="railBridgeDot" class="dot"></span>
+          <span id="railBridgeText" class="mono">Checking…</span>
+        </div>
+
+        <nav class="nav-list" aria-label="Dashboard sections">
+          <button class="nav-item active" data-tab="bookmarks">
+            <span class="nav-left">
+              <span class="nav-icon" aria-hidden="true">🔖</span>
+              <span>Bookmarks</span>
+            </span>
+            <span id="navBookmarksBadge" class="nav-badge mono">—</span>
+          </button>
+          <button class="nav-item" data-tab="xsync">
+            <span class="nav-left">
+              <span class="nav-icon" aria-hidden="true">↻</span>
+              <span>X Sync</span>
+            </span>
+            <span id="navXBadge" class="nav-badge mono">Ready</span>
+          </button>
+          <button class="nav-item" data-tab="captures">
+            <span class="nav-left">
+              <span class="nav-icon" aria-hidden="true">◫</span>
+              <span>Captures</span>
+            </span>
+            <span id="navCapturesBadge" class="nav-badge mono">—</span>
+          </button>
+          <button class="nav-item" data-tab="settings">
+            <span class="nav-left">
+              <span class="nav-icon" aria-hidden="true">⚙</span>
+              <span>Settings</span>
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="rail-bottom">
+        <div class="rail-agent-row">
+          <span id="railAgentDot" class="dot"></span>
+          <span id="railAgentText" class="rail-agent-text">Local-Only Mode</span>
+        </div>
+        <div class="mono muted rail-caption">0 KB leaves your Mac</div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="main-area">
+      <!-- Update Banner -->
+      <div id="dashUpdateBanner" class="dash-banner hidden">
+        <span id="dashUpdateText">New version bundled in Sottle.app</span>
+        <button id="dashReloadExtBtn" class="btn compact">Open chrome://extensions ↗</button>
+      </div>
+
+      <!-- TAB 1: BOOKMARKS (3-Column Workspace) -->
+      <section id="tab-bookmarks" class="tab-panel bookmarks-layout">
+        <!-- Permission Gate (shown when optional bookmarks permission is not granted) -->
+        <div id="bookmarksPermGate" class="perm-gate hidden">
+          <div class="perm-card">
+            <div class="perm-title">Import Browser Bookmarks</div>
+            <p class="perm-desc">
+              Grant read-only access to your browser bookmark tree so you can pick specific folders, deduplicate against Sottle, and import metadata &amp; folder tags locally in seconds.
+            </p>
+            <button id="grantBookmarksPermBtn" class="btn primary">Authorize Browser Bookmarks</button>
+          </div>
+        </div>
+
+        <!-- Middle Column: Folder Tree -->
+        <div id="bookmarksFolderCol" class="folder-col hidden">
+          <div class="col-header">
+            <span class="eyebrow mono">BROWSER FOLDERS</span>
+            <button id="rescanBookmarksBtn" class="btn compact">Re-scan</button>
+          </div>
+          <div id="folderTree" class="folder-tree"></div>
+        </div>
+
+        <!-- Right Column: Bookmark List + Sticky Import Bar -->
+        <div id="bookmarksListCol" class="list-col hidden">
+          <div class="list-header">
+            <h1 class="page-title">Import Browser Bookmarks</h1>
+            <div class="search-row">
+              <input id="bookmarkSearchInput" type="search" placeholder="Filter bookmarks by title, domain, or folder…" />
+            </div>
+            <div class="filter-pills">
+              <button class="pill" data-bm-filter="all">All (<span id="bmCountAll">0</span>)</button>
+              <button class="pill active" data-bm-filter="new">New Only (<span id="bmCountNew">0</span>)</button>
+              <button class="pill" data-bm-filter="existing">In Sottle (<span id="bmCountExisting">0</span>)</button>
+              <div class="pills-spacer"></div>
+              <button id="selectVisibleBtn" class="btn ghost compact">Select visible</button>
+              <button id="deselectAllBtn" class="btn ghost compact">Clear</button>
+            </div>
+          </div>
+
+          <div id="bookmarkList" class="bookmark-list"></div>
+
+          <!-- Sticky Bottom Import Bar -->
+          <div class="import-bar">
+            <div class="import-bar-left">
+              <div id="importSummaryText" class="import-summary">
+                0 new bookmarks selected · Metadata &amp; folder tags only (fast local import, no Agent storm)
+              </div>
+              <div id="importProgressWrap" class="progress-wrap hidden">
+                <div class="progress-track"><div id="importProgressFill" class="progress-fill"></div></div>
+                <span id="importProgressLabel" class="mono muted">0 / 0</span>
+              </div>
+            </div>
+            <div class="import-bar-right">
+              <label class="inline-switch">
+                <span class="muted">Skip existing</span>
+                <span class="switch">
+                  <input id="skipExistingToggle" type="checkbox" checked />
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+              <button id="importBookmarksBtn" class="btn primary" disabled>Import 0 Bookmarks</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: X SYNC -->
+      <section id="tab-xsync" class="tab-panel single-col hidden">
+        <div class="panel-inner">
+          <div class="panel-head">
+            <h1 class="page-title">X Bookmarks &amp; Likes Sync</h1>
+            <span id="xLastSyncBadge" class="badge">Ready</span>
+          </div>
+
+          <div class="card">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Manual Catch-Up Sync</div>
+                <div class="muted">Opens a quiet background X tab with human-like pacing and incremental early-stop.</div>
+              </div>
+              <div class="btn-group">
+                <button id="xCatchUpBtn" class="btn primary">Sync Bookmarks &amp; Likes</button>
+                <button id="xStopCatchUpBtn" class="btn hidden">Stop</button>
+              </div>
+            </div>
+            <div id="xCatchUpProgress" class="info-strip mono hidden">Starting…</div>
+          </div>
+
+          <div class="card">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Automatic Schedule</div>
+                <div id="xScheduleMeta" class="muted mono">Checking schedule…</div>
+              </div>
+              <select id="xScheduleSelect">
+                <option value="0">Off</option>
+                <option value="180">Every 3 hours</option>
+                <option value="360" selected>Every 6 hours</option>
+                <option value="1440">Daily</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="xQueueCard" class="card hidden">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Offline Pending Queue</div>
+                <div id="xQueueLabel" class="muted mono">0 queued</div>
+              </div>
+              <button id="xFlushQueueBtn" class="btn primary compact">Retry Now</button>
+            </div>
+          </div>
+
+          <div id="xStatusToast" class="info-strip hidden"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CAPTURES -->
+      <section id="tab-captures" class="tab-panel single-col hidden">
+        <div class="panel-inner">
+          <div class="panel-head">
+            <h1 class="page-title">Recent Captures in Sottle</h1>
+            <div class="btn-group">
+              <div class="segmented" id="capturesSourceSwitch">
+                <button class="seg-btn active" data-cap-source="bookmark">Bookmarks</button>
+                <button class="seg-btn" data-cap-source="arxiv">arXiv Papers</button>
+              </div>
+              <button id="refreshCapturesBtn" class="btn compact">Refresh</button>
+            </div>
+          </div>
+
+          <div id="capturesList" class="captures-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section id="tab-settings" class="tab-panel single-col hidden">
+        <div class="panel-inner">
+          <div class="panel-head">
+            <h1 class="page-title">Settings</h1>
+          </div>
+
+          <!-- Pairing Token -->
+          <div class="card">
+            <div class="card-title">Sottle Local Bridge Connection</div>
+            <div class="muted">Find your pairing token in Sottle → Settings → Sources → Capture.</div>
+            <div class="input-row">
+              <input id="settingsTokenInput" type="password" class="mono" placeholder="Paste Sottle pairing token (stl_…)…" autocomplete="off" />
+              <button id="settingsSaveTokenBtn" class="btn primary">Connect &amp; Test</button>
+            </div>
+            <div id="settingsConnMsg" class="mono muted small-msg"></div>
+          </div>
+
+          <!-- Appearance -->
+          <div class="card">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Appearance</div>
+                <div class="muted">Follows your macOS system appearance by default, or lock to Dark / Light.</div>
+              </div>
+              <div class="segmented" id="themeSegmented">
+                <button class="seg-btn active" data-theme-opt="system">System</button>
+                <button class="seg-btn" data-theme-opt="dark">Dark</button>
+                <button class="seg-btn" data-theme-opt="light">Light</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Clip Defaults -->
+          <div class="card">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Capture Viewport Screenshot by Default</div>
+                <div class="muted">Saves a compressed 1440px JPEG locally for visual preview &amp; on-device EmbeddingGemma 2 search.</div>
+              </div>
+              <label class="switch">
+                <input id="defaultScreenshotToggle" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="card-divider"></div>
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Enable Local Agent Curation by Default</div>
+                <div class="muted">Queues captured webpages for async local Agent summary &amp; tagging (HTTP 202).</div>
+              </div>
+              <label class="switch">
+                <input id="defaultCurateToggle" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Privacy Screenshot Blacklist -->
+          <div class="card">
+            <div class="card-row between">
+              <div>
+                <div class="card-title">Screenshot Privacy Blocklist</div>
+                <div class="muted">One domain or URL keyword per line. Matching pages automatically disable screenshots in Popup.</div>
+              </div>
+              <button id="resetBlacklistBtn" class="btn compact">Reset Defaults</button>
+            </div>
+            <textarea id="blacklistTextarea" rows="6" class="mono blacklist-box"></textarea>
+            <div class="card-row between">
+              <span id="blacklistSavedMsg" class="mono muted small-msg"></span>
+              <button id="saveBlacklistBtn" class="btn primary compact">Save Blocklist</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="dashboard.js"></script>
+</body>
+</html>

@@ -1,50 +1,46 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="UTF-8" />
   <title>Sottle Capture</title>
+  <link rel="stylesheet" href="theme.css" />
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="shell">
+    <!-- Header -->
     <header class="header">
       <div class="title-group">
-        <svg width="16" height="16" viewBox="0 0 64 64" fill="none" aria-hidden="true" style="flex-shrink:0">
+        <svg width="17" height="17" viewBox="0 0 64 64" fill="none" aria-hidden="true" class="brand-icon">
           <path d="M25.5 22 V26.5 L15 38 V49.5 A7 7 0 0 0 22 56.5 H42 A7 7 0 0 0 49 49.5 V38 L38.5 26.5 V22" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M24 47.5 L32 40.5 L40 47.5" stroke="currentColor" stroke-opacity="0.48" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
           <circle cx="24" cy="47.5" r="3.2" fill="currentColor"/><circle cx="32" cy="40.5" r="3.4" fill="currentColor"/><circle cx="40" cy="47.5" r="3.2" fill="currentColor"/>
           <path d="M 32 5 Q 34 11.5 40.5 13.5 Q 34 15.5 32 22 Q 30 15.5 23.5 13.5 Q 30 11.5 32 5 Z" fill="#32d74b"/>
           <circle cx="20.8" cy="15.5" r="2.5" fill="currentColor"/><circle cx="43.8" cy="10.5" r="2.8" fill="#32d74b"/>
         </svg>
-        <span class="title">Sottle</span>
-        <span id="bridgeBadge" class="badge muted">Checking…</span>
+        <div class="brand-stack">
+          <span class="title">Sottle</span>
+          <span id="bridgeStatus" class="status-inline">
+            <span id="bridgeDot" class="dot"></span>
+            <span id="bridgeText">Checking…</span>
+          </span>
+        </div>
       </div>
       <div class="header-right">
-        <button id="toggleTokenBtn" class="link-btn hidden" title="Change pairing token">Token</button>
-        <span id="versionLabel" class="mono muted">v0.8.0</span>
+        <button id="openDashboardBtn" class="header-link" title="Open full Dashboard (Bookmarks, X Sync, Settings)">Dashboard ↗</button>
+        <span id="versionLabel" class="mono muted version-tag">v1.0</span>
       </div>
     </header>
 
-    <!-- Extension Update Banner (shown only when Sottle bundles a newer extension version) -->
+    <!-- Extension Update Banner -->
     <div id="updateBanner" class="update-banner hidden">
       <span id="updateBannerText">Update available</span>
       <button id="openExtensionsBtn" class="btn compact">Reload ↗</button>
     </div>
 
-    <!-- Paper One-Click Save Card (shown only on arXiv / ar5iv / HF Papers tabs) -->
-    <div id="paperDivider" class="divider hidden"></div>
-    <section id="paperSection" class="section paper-section hidden">
-      <div class="row between">
-        <span class="label">ARXIV PAPER</span>
-        <span id="paperIdBadge" class="badge muted">arXiv</span>
-      </div>
-      <div id="paperTitle" class="paper-title">Paper</div>
-      <button id="savePaperBtn" class="btn primary full-width">Save Paper to Sottle</button>
-    </section>
-
-    <!-- Pairing Token Section (auto-hides once connected; click "Token" in header to edit) -->
-    <div id="tokenDivider" class="divider"></div>
-    <section id="tokenSection" class="section">
+    <!-- Pairing Token Section (shown only when disconnected or toggled) -->
+    <div id="tokenDivider" class="divider hidden"></div>
+    <section id="tokenSection" class="section hidden">
       <div class="row between">
         <label class="label" for="tokenInput">PAIRING TOKEN</label>
         <span class="hint">Settings → Sources → Capture</span>
@@ -55,47 +51,115 @@
       </div>
     </section>
 
-    <!-- Main X Sync Section -->
-    <div id="syncDivider" class="divider"></div>
-    <section id="syncSection" class="section">
+    <!-- Paper One-Click Save Card (arXiv / ar5iv / HF Papers) -->
+    <div id="paperDivider" class="divider hidden"></div>
+    <section id="paperSection" class="section hidden">
       <div class="row between">
-        <span class="label">X SYNC</span>
-        <span id="lastSyncBadge" class="mono muted">Ready</span>
+        <span class="label">ARXIV PAPER</span>
+        <span id="paperIdBadge" class="badge">arXiv</span>
+      </div>
+      <div id="paperTitle" class="paper-title">Paper</div>
+      <button id="savePaperBtn" class="btn primary full-width">Save Paper to Sottle</button>
+    </section>
+
+    <!-- State 01 & 03: Quick Web Clip Form -->
+    <div id="clipDivider" class="divider"></div>
+    <section id="clipSection" class="section">
+      <!-- State 03 Banner: Already Saved -->
+      <div id="alreadySavedBanner" class="saved-banner hidden">
+        <div class="saved-banner-title">Already in Sottle · Bookmarks</div>
+        <div id="alreadySavedMeta" class="saved-banner-meta mono">Saved earlier</div>
       </div>
 
-      <button id="catchUpBtn" class="btn primary full-width">Sync Bookmarks &amp; Likes</button>
+      <!-- 16:10 Viewport Screenshot Preview -->
+      <div id="screenshotCard" class="screenshot-card">
+        <img id="screenshotPreview" class="screenshot-img hidden" alt="Page viewport preview" />
+        <div id="screenshotPlaceholder" class="screenshot-placeholder mono">Capturing preview…</div>
+        <button id="toggleScreenshotBtn" type="button" class="screenshot-pill" title="Toggle screenshot capture">
+          <span class="pill-icon">◉</span>
+          <span id="screenshotPillLabel">Screenshot On</span>
+        </button>
+      </div>
 
-      <!-- Live Background Sync Progress -->
-      <div id="catchUpBox" class="catchup-box hidden">
-        <div class="row between gap-6">
-          <span id="catchUpText" class="mono">Starting…</span>
-          <button id="stopCatchUpBtn" class="btn compact">Stop</button>
+      <!-- Editable Title + Domain/Reading Time -->
+      <input id="clipTitleInput" type="text" placeholder="Page title…" />
+      <div id="clipMetaLine" class="clip-meta mono muted"></div>
+
+      <!-- Highlighted Selection Quote (shown only if user selected text on page) -->
+      <div id="selectionBox" class="selection-box hidden">
+        <span class="selection-prefix">Quoted selection:</span>
+        <span id="selectionPreview"></span>
+      </div>
+
+      <!-- Optional Note (Cmd+Enter submits) -->
+      <textarea id="clipNoteInput" rows="2" placeholder="Add a quick note… (⌘↵)"></textarea>
+
+      <!-- Tags + Agent Curate Switch -->
+      <div class="row between gap-8">
+        <input id="clipTagsInput" type="text" class="tags-input" placeholder="tags (comma separated)" />
+        <label class="agent-toggle" id="agentToggleWrap">
+          <span class="switch">
+            <input id="agentCurateToggle" type="checkbox" checked />
+            <span class="switch-track"></span>
+          </span>
+          <span class="agent-toggle-text">
+            <span class="agent-toggle-title">Agent Curate</span>
+            <span id="agentToggleSub" class="agent-toggle-sub mono">Checking…</span>
+          </span>
+        </label>
+      </div>
+
+      <button id="saveClipBtn" class="btn primary full-width">Save to Sottle</button>
+    </section>
+
+    <!-- State 02: Saved & 202 Agent Curating / Curated Result -->
+    <section id="resultSection" class="section hidden">
+      <div class="result-top">
+        <img id="resultThumb" class="result-thumb hidden" alt="" />
+        <div class="result-head">
+          <div id="resultTitle" class="result-title"></div>
+          <div id="resultBadge" class="result-status">
+            <span id="resultStatusIcon" class="result-check">✓</span>
+            <span id="resultStatusText" class="mono">Saved</span>
+          </div>
         </div>
       </div>
 
-      <div class="row between">
-        <span class="hint">Auto-sync</span>
-        <select id="scheduleSelect">
-          <option value="0">Off</option>
-          <option value="180">Every 3 hours</option>
-          <option value="360" selected>Every 6 hours</option>
-          <option value="1440">Daily</option>
-        </select>
+      <div id="curateResultCard" class="curate-card hidden">
+        <div id="curateCardEyebrow" class="label mono">LOCAL AGENT SUMMARY</div>
+        <div id="curateSummaryText" class="curate-summary">Analyzing page locally…</div>
+        <div id="curateTagsRow" class="curate-tags hidden"></div>
       </div>
-      <div id="scheduleMeta" class="schedule-meta mono muted"></div>
 
-      <!-- Offline Pending Queue (only visible when > 0) -->
-      <div id="queueBox" class="queue-box hidden">
-        <div class="row between">
-          <span id="queueLabel" class="mono">0 queued offline</span>
-          <button id="flushQueueBtn" class="btn compact primary">Retry</button>
-        </div>
+      <div class="row gap-6">
+        <button id="openInSottleBtn" class="btn full-width">Open in Sottle ↗</button>
+        <button id="doneBtn" class="btn ghost">Done</button>
       </div>
     </section>
 
+    <!-- Non-Web Tab Fallback (chrome://, new tab, etc.) -->
+    <section id="nonWebSection" class="section hidden">
+      <div class="non-web-card">
+        <div class="non-web-title">Not a clippable webpage</div>
+        <div class="hint">Open any http/https page to clip with screenshot, or open the Dashboard to import browser bookmarks &amp; manage X Sync.</div>
+      </div>
+      <button id="nonWebDashboardBtn" class="btn primary full-width">Open Dashboard ↗</button>
+    </section>
+
     <div id="statusBox" class="status-box hidden"></div>
+
+    <!-- Compact Single-Row Footer -->
+    <div class="divider"></div>
+    <footer class="footer">
+      <div class="row gap-6">
+        <span id="footerXDot" class="dot"></span>
+        <span id="footerXText" class="mono muted">X · Ready</span>
+      </div>
+      <button id="footerDashboardLink" class="footer-link">Open Dashboard →</button>
+    </footer>
   </div>
 
+  <script src="shared.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

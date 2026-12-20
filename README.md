@@ -1,18 +1,19 @@
-# Sottle Capture (Browser Extension)
+# Sottle Capture (`v1.0.0`)
 
-Zero-dependency Manifest V3 browser extension that syncs your X **Likes** & **Bookmarks** and saves **arXiv / Hugging Face** papers directly into your local **Sottle** desktop app over `127.0.0.1:43822`.
+Zero-dependency Manifest V3 browser extension for [Sottle](https://sottle.app) over loopback `127.0.0.1:43822` (0 KB leaves your Mac).
 
-## Install in Chrome / Arc / Brave / Edge (10 seconds)
+## Features
 
-1. Open `chrome://extensions` in your browser.
-2. Enable **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select this `sottle-capture` folder.
-4. Open **Sottle → Settings → Sources → X**, copy the **Pairing Token**, paste it into the extension popup, and click **Connect**.
+- **Quick Web Clip Popup (`popup.html`)**: One-click save any webpage into Sottle's **Bookmarks** source with clean DOM Markdown extraction, highlighted selection quotes, compressed 1440px viewport screenshot (`sottle-capture://`), optional note & tags, and async local Agent curation (`HTTP 202` with live summary feedback).
+- **Full-Page Dashboard (`dashboard.html`)**:
+  - **Browser Bookmarks Import**: Optional read-only `bookmarks` permission with folder tree selection, Sottle deduplication (`In Sottle ✓`), and fast metadata-only batch import (`curate: false`).
+  - **X Sync**: Background human-paced Likes & Bookmarks sync with automatic schedule, cooldown protection, and offline queue.
+  - **Captures & Papers**: Browse and manage saved bookmarks and arXiv papers directly from your browser.
+  - **Settings**: System / Dark / Light appearance, default screenshot & Agent curation toggles, and customizable screenshot privacy blocklist.
+- **arXiv / Hugging Face Papers**: Automatic one-click paper archiving when viewing arXiv, ar5iv, or Hugging Face paper pages.
 
-## Usage
+## Install in Chrome / Arc / Brave / Edge
 
-- Visit your X **Bookmarks** (`https://x.com/i/bookmarks`) or **Likes** (`https://x.com/<handle>/likes`).
-- Click the **Sottle Capture** extension icon:
-  - **Sync Visible** — imports all posts currently loaded on the page.
-  - **Auto-Scroll Sync** — gently scrolls and imports up to your chosen limit, automatically stopping when it reaches posts already saved in Sottle.
-  - **Export JSON** — saves a local JSON file you can import into Sottle anytime even if Sottle is closed.
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select this `capture` folder (or open via **Sottle → Settings → Sources → Capture**).
+3. Copy your **Pairing Token** from Sottle, paste it into the popup or Dashboard Settings, and click **Connect**.

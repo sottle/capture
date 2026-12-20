@@ -115,8 +115,12 @@ const DEFAULT_SETTINGS = {
   lastScheduledSkipReason: "",
   catchUpState: DEFAULT_CATCHUP_STATE,
   pendingQueue: [],
+  pendingWebClips: [],
   lastSyncSummary: "",
   lastSyncAt: null,
+  themeMode: "system",
+  defaultCaptureScreenshot: true,
+  defaultAgentCurate: true,
 };
 
 function bridgeHeaders(token, withJson = false) {
@@ -1552,11 +1556,68 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
 
 // MARK: - Runtime Messages
 
+async function enqueueWebClip(clip, curate = false) {
+  if (!clip || !clip.sourceId) return { ok: false };
+  const state = await getState();
+  const list = Array.isArray(state.pendingWebClips) ? [...state.pendingWebClips] : [];
+  const filtered = list.filter((entry) => entry?.clip?.sourceId !== clip.sourceId);
+  filtered.push({ clip, curate: Boolean(curate), queuedAt: Date.now() });
+  const trimmed = filtered.slice(-100);
+  await chrome.storage.local.set({ pendingWebClips: trimmed });
+  return { ok: true, pending: trimmed.length };
+}
+
+async function flushWebClips() {
+  const state = await getState();
+  const token = state.sottleToken || "";
+  const list = Array.isArray(state.pendingWebClips) ? state.pendingWebClips : [];
+  if (!token || list.length === 0) return { flushed: 0, remaining: list.length };
+
+  const remaining = [];
+  let flushed = 0;
+  for (const entry of list) {
+    try {
+      const resp = await fetchWithTimeout(
+        `${BRIDGE_BASE}/v1/items`,
+        {
+          method: "POST",
+          headers: bridgeHeaders(token, true),
+          body: JSON.stringify({
+            sourceType: "bookmark",
+            pluginId: "capture.web",
+            curate: Boolean(entry.curate),
+            items: [entry.clip],
+          }),
+        },
+        15000
+      );
+      if (resp.ok) {
+        flushed += 1;
+      } else if (resp.status >= 400 && resp.status < 500 && resp.status !== 403 && resp.status !== 401) {
+        // Drop malformed 4xx entries permanently
+      } else {
+        remaining.push(entry);
+      }
+    } catch {
+      remaining.push(entry);
+    }
+  }
+  await chrome.storage.local.set({ pendingWebClips: remaining });
+  return { flushed, remaining: remaining.length };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "SOTTLE_IS_MANAGED_TAB") {
     const tabId = sender?.tab?.id;
     sendResponse({ managed: Boolean(typeof tabId === "number" && managedBackgroundTabIds.has(tabId)) });
     return false;
+  }
+
+  if (msg.type === "SOTTLE_ENQUEUE_WEB_CLIP") {
+    enqueueWebClip(msg.clip, Boolean(msg.curate))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
   }
 
   if (msg.type === "SOTTLE_ENQUEUE_TWEETS") {
@@ -1567,8 +1628,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "SOTTLE_FLUSH_QUEUE") {
-    flushQueue()
-      .then((res) => sendResponse(res))
+    Promise.all([flushQueue(), flushWebClips()])
+      .then(([tweetRes, clipRes]) => sendResponse({ ...tweetRes, webClipsFlushed: clipRes.flushed }))
       .catch((err) => sendResponse({ status: "error", error: err.message }));
     return true;
   }
