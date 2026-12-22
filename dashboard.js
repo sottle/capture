@@ -859,22 +859,37 @@ async function runBatchBookmarkImport() {
 
 // MARK: - Tab 2: X Sync
 
+let lastKnownXSyncState = null;
+
+function formatRemainingDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins >= 60) {
+    const hrs = mins / 60;
+    return `${hrs % 1 === 0 ? hrs.toFixed(0) : hrs.toFixed(1)}h`;
+  }
+  return `${mins}m`;
+}
+
 function renderXSyncState(state, schedule) {
-  const running = Boolean(state?.running);
+  if (state) lastKnownXSyncState = state;
+  const effectiveState = state ?? lastKnownXSyncState;
+  const running = Boolean(effectiveState?.running);
   el.xCatchUpBtn.disabled = running || !bridgeConnected;
   el.xCatchUpBtn.textContent = running ? "Syncing in background…" : "Sync Bookmarks & Likes";
   el.xStopCatchUpBtn.classList.toggle("hidden", !running);
 
   if (running) {
-    el.xCatchUpProgress.textContent = state.message || "Syncing…";
+    el.xCatchUpProgress.textContent = effectiveState.message || "Syncing…";
     el.xCatchUpProgress.classList.remove("hidden");
     el.xLastSyncBadge.textContent = "Syncing";
     el.xLastSyncBadge.className = "badge warn";
     el.navXBadge.textContent = "Syncing";
   } else {
     el.xCatchUpProgress.classList.add("hidden");
-    if (schedule?.lastCatchUpAt) {
-      const rel = relativeTimeShort(schedule.lastCatchUpAt);
+    const lastRun = schedule?.lastRunAt || schedule?.lastCatchUpAt || effectiveState?.finishedAt || null;
+    const rel = lastRun ? relativeTimeShort(lastRun) : "";
+    if (rel) {
       el.xLastSyncBadge.textContent = `Synced ${rel}`;
       el.xLastSyncBadge.className = "badge ok";
       el.navXBadge.textContent = rel;
@@ -886,16 +901,38 @@ function renderXSyncState(state, schedule) {
   }
 
   if (schedule) {
-    if (schedule.cooldownUntil && schedule.cooldownUntil > Date.now()) {
-      const mins = Math.ceil((schedule.cooldownUntil - Date.now()) / 60000);
+    const cooldownMs = Number.isFinite(schedule.cooldownRemainingMs)
+      ? schedule.cooldownRemainingMs
+      : Number.isFinite(schedule.cooldownUntil)
+        ? Math.max(0, schedule.cooldownUntil - Date.now())
+        : 0;
+
+    if (cooldownMs > 0) {
+      const mins = Math.max(1, Math.ceil(cooldownMs / 60000));
       el.xScheduleMeta.textContent = `Rate-limit cooldown: ~${mins}m remaining`;
-    } else if (schedule.intervalMinutes === 0) {
+    } else if (!schedule.enabled || schedule.intervalMinutes === 0) {
       el.xScheduleMeta.textContent = "Automatic background sync is off";
-    } else if (schedule.nextRunAt) {
-      const mins = Math.max(1, Math.round((schedule.nextRunAt - Date.now()) / 60000));
-      el.xScheduleMeta.textContent = `Next auto-sync in ~${mins >= 60 ? `${(mins / 60).toFixed(1)}h` : `${mins}m`}`;
     } else {
-      el.xScheduleMeta.textContent = `Every ${schedule.intervalMinutes >= 1440 ? "24h" : `${schedule.intervalMinutes / 60}h`}`;
+      let remainingMs = Number.isFinite(schedule.remainingMs) ? schedule.remainingMs : null;
+      if (remainingMs === null && schedule.nextRunAt) {
+        const nextMs = typeof schedule.nextRunAt === "number" ? schedule.nextRunAt : Date.parse(schedule.nextRunAt);
+        if (Number.isFinite(nextMs)) {
+          remainingMs = Math.max(0, nextMs - Date.now());
+        }
+      }
+
+      if (schedule.due || (remainingMs !== null && remainingMs < 60_000)) {
+        el.xScheduleMeta.textContent = schedule.skipReason
+          ? `Next auto-sync pending (${schedule.skipReason})`
+          : "Next auto-sync due soon";
+      } else if (remainingMs !== null) {
+        const formatted = formatRemainingDuration(remainingMs);
+        el.xScheduleMeta.textContent = formatted
+          ? `Next auto-sync in ~${formatted}`
+          : `Every ${schedule.intervalMinutes >= 1440 ? "24h" : `${schedule.intervalMinutes / 60}h`}`;
+      } else {
+        el.xScheduleMeta.textContent = `Every ${schedule.intervalMinutes >= 1440 ? "24h" : `${schedule.intervalMinutes / 60}h`}`;
+      }
     }
   }
 }

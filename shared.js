@@ -265,6 +265,18 @@ const SottleShared = (() => {
   function pageContentExtractorScript() {
     const MAX_CHARS = 28000;
 
+    // Prefer bundled Defuddle extractor (25+ site rules, math/LaTeX, diagrams, callouts) when injected
+    if (typeof globalThis.__sottleDefuddleExtract === "function") {
+      try {
+        const defuddled = globalThis.__sottleDefuddleExtract(MAX_CHARS);
+        if (defuddled && typeof defuddled.markdown === "string" && defuddled.markdown.trim().length >= 40) {
+          return defuddled;
+        }
+      } catch {
+        // Fall back to lightweight built-in DOM extractor below
+      }
+    }
+
     function getMeta(selectors) {
       for (const sel of selectors) {
         const el = document.querySelector(sel);
@@ -339,6 +351,90 @@ const SottleShared = (() => {
       return best || document.body;
     }
 
+    function resolveBestImageSrc(img, pictureEl) {
+      if (!img) return "";
+      const parseSrcset = (raw) => {
+        if (!raw) return "";
+        const entries = raw
+          .split(",")
+          .map((part) => part.trim().split(/\s+/)[0])
+          .filter((u) => u && !u.startsWith("data:") && !u.startsWith("blob:"));
+        return entries[entries.length - 1] || entries[0] || "";
+      };
+
+      const candidates = [
+        img.currentSrc,
+        img.getAttribute("data-src"),
+        img.getAttribute("data-original"),
+        img.getAttribute("data-lazy-src"),
+        img.getAttribute("data-actualsrc"),
+        img.getAttribute("src"),
+        parseSrcset(img.getAttribute("srcset")),
+      ];
+      if (pictureEl) {
+        const sources = pictureEl.querySelectorAll("source");
+        for (const s of sources) {
+          candidates.push(parseSrcset(s.getAttribute("srcset")));
+        }
+      }
+
+      for (const raw of candidates) {
+        const cleaned = (raw || "").trim();
+        if (!cleaned || cleaned.startsWith("data:") || cleaned.startsWith("blob:")) continue;
+        try {
+          const abs = new URL(cleaned, location.href).href;
+          if (/^https?:\/\//i.test(abs)) return abs;
+        } catch {
+          continue;
+        }
+      }
+      return "";
+    }
+
+    function isTinyDecorativeImage(img) {
+      if (!img) return true;
+      const nw = Number(img.naturalWidth || 0);
+      const nh = Number(img.naturalHeight || 0);
+      if (nw > 0 && nh > 0 && nw < 32 && nh < 32) return true;
+      const rect = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+      if (rect && rect.width > 0 && rect.height > 0 && rect.width < 28 && rect.height < 28) return true;
+      return false;
+    }
+
+    function imageToMarkdown(img, pictureEl) {
+      if (!img || isTinyDecorativeImage(img)) return "";
+      const abs = resolveBestImageSrc(img, pictureEl);
+      if (!abs) return "";
+      const alt = (img.getAttribute("alt") || "").replace(/[\r\n]+/g, " ").replace(/[[\]]/g, "").trim();
+      return `![${alt}](${abs})`;
+    }
+
+    function isHiddenNode(el) {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+      if (el.getAttribute("aria-hidden") === "true" || el.hasAttribute("hidden")) return true;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!style) return false;
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return true;
+      return false;
+    }
+
+    function joinInlineFragments(fragments) {
+      let out = "";
+      for (const raw of fragments) {
+        if (!raw) continue;
+        if (out && !/\s$/.test(out) && !/^\s/.test(raw)) {
+          const prevChar = out[out.length - 1];
+          const nextChar = raw[0];
+          // Insert space when adjacent inline/flex elements touch with alphanumeric boundaries
+          if (/[A-Za-z0-9]/.test(prevChar) && /[A-Za-z0-9]/.test(nextChar)) {
+            out += " ";
+          }
+        }
+        out += raw;
+      }
+      return out;
+    }
+
     function inlineMd(node) {
       if (!node) return "";
       if (node.nodeType === Node.TEXT_NODE) {
@@ -346,53 +442,128 @@ const SottleShared = (() => {
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return "";
       const tag = node.tagName;
-      if (SKIP_TAGS.has(tag)) return "";
+      if (SKIP_TAGS.has(tag) || isHiddenNode(node)) return "";
       if (tag === "BR") return "\n";
-      if (tag === "CODE") {
-        const t = (node.textContent || "").trim();
-        return t ? `\`${t}\`` : "";
+      if (tag === "IMG") {
+        return imageToMarkdown(node, node.parentElement?.tagName === "PICTURE" ? node.parentElement : null);
       }
-      const inner = Array.from(node.childNodes).map(inlineMd).join("");
+      if (tag === "PICTURE") {
+        return imageToMarkdown(node.querySelector("img"), node);
+      }
+      if (tag === "CODE") {
+        const raw = node.textContent || "";
+        const t = raw.trim();
+        if (!t) return "";
+        const lead = /^\s/.test(raw) ? " " : "";
+        const trail = /\s$/.test(raw) ? " " : "";
+        return `${lead}\`${t}\`${trail}`;
+      }
+
+      const pieces = [];
+      for (const child of node.childNodes) {
+        const piece = inlineMd(child);
+        if (!piece) continue;
+        pieces.push(piece);
+      }
+      const inner = joinInlineFragments(pieces);
       const trimmed = inner.trim();
       if (!trimmed) return "";
-      if (tag === "STRONG" || tag === "B") return `**${trimmed}**`;
-      if (tag === "EM" || tag === "I") return `*${trimmed}*`;
+
+      const leadSpace = /^\s/.test(inner) ? " " : "";
+      const trailSpace = /\s$/.test(inner) ? " " : "";
+
+      if (tag === "STRONG" || tag === "B") return `${leadSpace}**${trimmed}**${trailSpace}`;
+      if (tag === "EM" || tag === "I") return `${leadSpace}*${trimmed}*${trailSpace}`;
+      if (tag === "DEL" || tag === "S") return `${leadSpace}~~${trimmed}~~${trailSpace}`;
       if (tag === "A") {
         const href = node.getAttribute("href") || "";
-        if (!href || href.startsWith("#") || href.startsWith("javascript:")) return trimmed;
+        if (!href || href.startsWith("#") || href.startsWith("javascript:")) return `${leadSpace}${trimmed}${trailSpace}`;
         try {
           const abs = new URL(href, location.href).href;
-          return trimmed === abs ? abs : `[${trimmed}](${abs})`;
+          const linkText = trimmed === abs ? abs : `[${trimmed}](${abs})`;
+          return `${leadSpace}${linkText}${trailSpace}`;
         } catch {
-          return trimmed;
-        }
-      }
-      if (tag === "IMG") {
-        const src = node.getAttribute("src") || "";
-        const alt = (node.getAttribute("alt") || "").trim();
-        if (!src || src.startsWith("data:")) return "";
-        try {
-          const abs = new URL(src, location.href).href;
-          return `![${alt}](${abs})`;
-        } catch {
-          return "";
+          return `${leadSpace}${trimmed}${trailSpace}`;
         }
       }
       return inner;
     }
 
     const blocks = [];
+    const seenImageUrls = new Set();
+
+    function pushImageMarkdown(md) {
+      if (!md) return;
+      const m = md.match(/\((https?:\/\/[^)]+)\)$/);
+      if (m && seenImageUrls.has(m[1])) return;
+      if (m) seenImageUrls.add(m[1]);
+      blocks.push(md);
+    }
+
     function walk(node) {
       if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
       const tag = node.tagName;
-      if (SKIP_TAGS.has(tag)) return;
-      const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
-      if (style && (style.display === "none" || style.visibility === "hidden")) return;
+      if (SKIP_TAGS.has(tag) || isHiddenNode(node)) return;
 
       if (/^H[1-6]$/.test(tag)) {
         const level = Number(tag[1]);
-        const txt = inlineMd(node).trim();
+        const hasRichInline = Boolean(node.querySelector("a, code"));
+        const txt = hasRichInline
+          ? inlineMd(node).replace(/[ \t]+/g, " ").trim()
+          : (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
         if (txt) blocks.push(`${"#".repeat(level)} ${txt}`);
+        return;
+      }
+      if (tag === "FIGURE") {
+        const picture = node.querySelector("picture");
+        const img = node.querySelector("img");
+        const video = node.querySelector("video");
+        let pushedMedia = false;
+        if (img) {
+          const md = imageToMarkdown(img, picture);
+          if (md) {
+            pushImageMarkdown(md);
+            pushedMedia = true;
+          }
+        } else if (video) {
+          const poster = (video.getAttribute("poster") || "").trim();
+          if (poster && !poster.startsWith("data:")) {
+            try {
+              const abs = new URL(poster, location.href).href;
+              if (/^https?:\/\//i.test(abs)) {
+                pushImageMarkdown(`![Video preview](${abs})`);
+                pushedMedia = true;
+              }
+            } catch {}
+          }
+        }
+        const caption = node.querySelector("figcaption");
+        const capText = caption ? inlineMd(caption).replace(/\s+/g, " ").trim() : "";
+        if (capText) blocks.push(`*${capText}*`);
+        if (pushedMedia || capText) return;
+      }
+      if (tag === "PICTURE") {
+        const md = imageToMarkdown(node.querySelector("img"), node);
+        if (md) pushImageMarkdown(md);
+        return;
+      }
+      if (tag === "IMG") {
+        const md = imageToMarkdown(node, null);
+        if (md) pushImageMarkdown(md);
+        return;
+      }
+      if (tag === "VIDEO") {
+        const poster = (node.getAttribute("poster") || "").trim();
+        if (poster && !poster.startsWith("data:")) {
+          try {
+            const abs = new URL(poster, location.href).href;
+            if (/^https?:\/\//i.test(abs)) pushImageMarkdown(`![Video preview](${abs})`);
+          } catch {}
+        }
+        return;
+      }
+      if (tag === "HR") {
+        blocks.push("---");
         return;
       }
       if (tag === "PRE") {
@@ -401,6 +572,23 @@ const SottleShared = (() => {
         const lang = langMatch ? langMatch[1] : "";
         const codeText = (codeEl ? codeEl.textContent : node.textContent || "").replace(/\r\n?/g, "\n").trim();
         if (codeText) blocks.push(`\`\`\`${lang}\n${codeText}\n\`\`\``);
+        return;
+      }
+      if (tag === "TABLE") {
+        const rows = Array.from(node.querySelectorAll("tr")).map((tr) =>
+          Array.from(tr.children)
+            .filter((c) => c.tagName === "TH" || c.tagName === "TD")
+            .map((cell) => inlineMd(cell).replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|").trim())
+        ).filter((r) => r.length > 0 && r.some(Boolean));
+        if (rows.length > 0) {
+          const colCount = Math.max(...rows.map((r) => r.length));
+          const pad = (r) => Array.from({ length: colCount }, (_, i) => r[i] || "");
+          const header = pad(rows[0]);
+          const sep = Array.from({ length: colCount }, () => "---");
+          const body = rows.slice(1).map(pad);
+          const mdRows = [header, sep, ...body].map((r) => `| ${r.join(" | ")} |`);
+          blocks.push(mdRows.join("\n"));
+        }
         return;
       }
       if (tag === "BLOCKQUOTE") {
@@ -419,7 +607,7 @@ const SottleShared = (() => {
         const items = Array.from(node.children).filter((c) => c.tagName === "LI");
         const lines = items
           .map((li, idx) => {
-            const txt = inlineMd(li).replace(/\s*\n\s*/g, " ").trim();
+            const txt = inlineMd(li).replace(/\s*\n\s*/g, " ").replace(/[ \t]+/g, " ").trim();
             if (!txt) return "";
             return tag === "OL" ? `${idx + 1}. ${txt}` : `- ${txt}`;
           })
@@ -428,7 +616,7 @@ const SottleShared = (() => {
         return;
       }
       if (tag === "P") {
-        const txt = inlineMd(node).trim();
+        const txt = inlineMd(node).replace(/[ \t]+/g, " ").trim();
         if (txt) blocks.push(txt);
         return;
       }
@@ -441,7 +629,19 @@ const SottleShared = (() => {
     const root = pickRootContainer();
     if (root) walk(root);
 
-    let markdown = blocks.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+    // Deduplicate adjacent identical heading/paragraph lines (common in interactive web demos)
+    const dedupedBlocks = [];
+    for (const block of blocks) {
+      const prev = dedupedBlocks[dedupedBlocks.length - 1];
+      const normCurr = block.replace(/^#{1,6}\s+/, "").trim();
+      const normPrev = prev ? prev.replace(/^#{1,6}\s+/, "").trim() : "";
+      if (prev && normCurr && normCurr === normPrev && block.length < 160) {
+        continue;
+      }
+      dedupedBlocks.push(block);
+    }
+
+    let markdown = dedupedBlocks.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
     if (!markdown && root) {
       markdown = (root.innerText || "").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     }

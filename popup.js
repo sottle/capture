@@ -259,6 +259,15 @@ async function captureCurrentScreenshot() {
 async function extractCurrentPageContent() {
   if (!activeTab?.id) return null;
   try {
+    // Inject bundled Defuddle (Obsidian's HTML-to-Markdown engine) first; falls back cleanly to DOM walker if unavailable.
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: activeTab.id },
+        files: ["vendor/defuddle.min.js"],
+      });
+    } catch {
+      // Ignore injection failure and let pageContentExtractorScript fallback run
+    }
     const results = await chrome.scripting.executeScript({
       target: { tabId: activeTab.id },
       func: pageContentExtractorScript,
