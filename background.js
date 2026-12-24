@@ -870,30 +870,37 @@ async function ensureContentScriptOnTab(tabId) {
   return true;
 }
 
-async function waitForXHistoryReady(tabId, timeoutMs = 15000) {
+async function waitForXHistoryReady(tabId, timeoutMs = 15000, { requireArticles = false } = {}) {
   const deadline = Date.now() + timeoutMs;
+  let lastStatus = null;
   while (Date.now() < deadline) {
-    if (catchUpCancelled) return { ready: false, cancelled: true };
+    if (catchUpCancelled) return { ready: false, cancelled: true, status: lastStatus };
     try {
       await ensureContentScriptOnTab(tabId);
       const status = await chrome.tabs.sendMessage(tabId, { type: "SOTTLE_CATCHUP_READY_CHECK" });
+      if (status) lastStatus = status;
       if (status?.isLogin) {
-        return { ready: false, isLogin: true };
+        return { ready: false, isLogin: true, status };
       }
       if (status?.rateLimited) {
-        return { ready: false, rateLimited: true, rateLimitReason: status.rateLimitReason || "error_banner" };
+        return { ready: false, rateLimited: true, rateLimitReason: status.rateLimitReason || "error_banner", status };
       }
-      if (status && (status.articleCount > 0 || status.tabCount > 0)) {
-        // Brief extra settle so first batch of articles hydrates
-        await sleepCancellable(randomInt(900, 1600));
-        return { ready: true, status };
+      if (status) {
+        const hasTweets = status.articleCount > 0;
+        const settledEmpty = Boolean(status.isEmptyState && !status.isLoading);
+        const onHistoryTabs = !requireArticles && status.pathname?.startsWith("/i/history") && status.tabCount > 0 && !status.isLoading;
+        if (hasTweets || settledEmpty || onHistoryTabs) {
+          // Brief extra settle so first batch of articles hydrates
+          await sleepCancellable(randomInt(800, 1400));
+          return { ready: true, status };
+        }
       }
     } catch {
       // Page still booting
     }
     await sleep(600);
   }
-  return { ready: true, timedOut: true };
+  return { ready: true, timedOut: true, status: lastStatus };
 }
 
 async function scrollAndCollectCurrentList(
@@ -976,7 +983,7 @@ async function scrollAndCollectCurrentList(
   let stepsSinceReadingPause = 0;
   let nextReadingPauseAfter = randomInt(5, 8);
 
-  while (!catchUpCancelled && phaseSeenIds.size < effectiveLimit && stagnantRounds < 5) {
+  while (!catchUpCancelled && phaseSeenIds.size < effectiveLimit && stagnantRounds < (phaseSeenIds.size === 0 ? 3 : 5)) {
     const delayMs = randomInt(2200, 4400);
     const ratio = Number(randomFloat(0.68, 1.04).toFixed(2));
     const shouldNudge = stagnantRounds >= 2;
@@ -1036,64 +1043,163 @@ async function scrollAndCollectCurrentList(
   return { added, updated, reason: stopReason, rateLimited: false };
 }
 
+async function navigateAndPrepareXPage(tabId, url, { requireArticles = true, timeoutMs = 18000 } = {}) {
+  await chrome.tabs.update(tabId, { url });
+  const loadRes = await waitForTabComplete(tabId, timeoutMs);
+  if (!loadRes.ok || catchUpCancelled) {
+    return { ok: false, tabId: loadRes.tabId, reason: catchUpCancelled ? "cancelled" : "closed" };
+  }
+  const ready = await waitForXHistoryReady(loadRes.tabId, 14000, { requireArticles });
+  if (ready?.cancelled || catchUpCancelled) {
+    return { ok: false, tabId: loadRes.tabId, reason: "cancelled", status: ready?.status };
+  }
+  if (ready?.isLogin) {
+    return { ok: false, tabId: loadRes.tabId, reason: "login_required", isLogin: true, status: ready?.status };
+  }
+  if (ready?.rateLimited) {
+    return {
+      ok: false,
+      tabId: loadRes.tabId,
+      reason: "rate_limited",
+      rateLimited: true,
+      rateLimitReason: ready.rateLimitReason,
+      status: ready?.status,
+    };
+  }
+  await ensureContentScriptOnTab(loadRes.tabId);
+  return { ok: true, tabId: loadRes.tabId, status: ready?.status, timedOut: Boolean(ready?.timedOut) };
+}
+
 async function runCatchUpPhase(
   tabId,
   target,
   token,
   maxItems,
-  { stopAtExisting = true, profileLikesUrl = null, collectedArticles = null } = {}
+  { stopAtExisting = true, profileLikesUrl = null, collectedArticles = null, initialStatus = null } = {}
 ) {
   const label = target === "bookmark" ? "Bookmarks" : "Likes";
   const effectiveLimit = maxItems > 0 ? maxItems : 2000;
+  const directUrl =
+    target === "bookmark"
+      ? "https://x.com/i/history"
+      : (profileLikesUrl || "https://x.com/i/history/likes");
   await saveCatchUpState({
     phase: target,
     message: `Opening ${label}…`,
   });
 
+  let activeTabId = tabId;
   let switched = false;
-  let switchError = "";
-  try {
-    await ensureContentScriptOnTab(tabId);
-    const switchRes = await chrome.tabs.sendMessage(tabId, {
+  let emptyState = false;
+  let lastStatus = initialStatus;
+
+  const ensureReadyForTarget = async (navUrl) => {
+    if (navUrl) {
+      const nav = await navigateAndPrepareXPage(activeTabId, navUrl, { requireArticles: true });
+      activeTabId = nav.tabId || activeTabId;
+      lastStatus = nav.status || lastStatus;
+      if (!nav.ok) {
+        return {
+          ok: false,
+          reason: nav.reason,
+          rateLimited: Boolean(nav.rateLimited),
+          rateLimitReason: nav.rateLimitReason || "",
+          isLogin: Boolean(nav.isLogin),
+        };
+      }
+      if (nav.status?.isEmptyState && nav.status?.articleCount === 0) {
+        emptyState = true;
+      }
+    }
+
+    // Check if we're already on the target collection (e.g. /i/bookmarks or /<handle>/likes)
+    await ensureContentScriptOnTab(activeTabId);
+    const check = await chrome.tabs.sendMessage(activeTabId, { type: "SOTTLE_CATCHUP_READY_CHECK" }).catch(() => null);
+    if (check) lastStatus = check;
+    if (check?.isEmptyState && check?.articleCount === 0) {
+      emptyState = true;
+    }
+
+    const onDesiredDirectPage =
+      (target === "bookmark" && (check?.pathname?.includes("/bookmarks") || (check?.pathname === "/i/history" && check?.collection === "bookmark"))) ||
+      (target === "like" && check?.pathname?.includes("/likes"));
+
+    if (onDesiredDirectPage) {
+      return { ok: true };
+    }
+
+    // If X redirected /i/bookmarks -> /i/history or we are on /i/history, switch to the matching tab
+    const switchRes = await chrome.tabs.sendMessage(activeTabId, {
       type: "SOTTLE_SWITCH_HISTORY_TAB",
       target,
     });
-    switched = Boolean(switchRes?.switched);
+    extLog("info", `catchUp switch ${target}`, {
+      pathname: check?.pathname || null,
+      switched: Boolean(switchRes?.switched),
+      collection: switchRes?.collection || null,
+      tabLabels: check?.tabLabels || [],
+      articleCount: check?.articleCount ?? null,
+    });
 
-    if (!switched && switchRes?.fallbackUrl) {
-      await chrome.tabs.update(tabId, { url: switchRes.fallbackUrl });
-      const loadRes = await waitForTabComplete(tabId, 18000);
-      if (!loadRes.ok) return { added: 0, updated: 0, scanned: 0, reason: "closed", skipped: true };
-      const ready = await waitForXHistoryReady(loadRes.tabId, 10000);
-      if (ready?.rateLimited) {
-        return { added: 0, updated: 0, scanned: 0, reason: "rate_limited", rateLimited: true, rateLimitReason: ready.rateLimitReason };
+    if (switchRes?.switched) {
+      const afterSwitch = await waitForXHistoryReady(activeTabId, 10000, { requireArticles: true });
+      lastStatus = afterSwitch?.status || lastStatus;
+      if (afterSwitch?.rateLimited) {
+        return { ok: false, reason: "rate_limited", rateLimited: true, rateLimitReason: afterSwitch.rateLimitReason || "" };
       }
-      await ensureContentScriptOnTab(loadRes.tabId);
-      switched = true;
+      if (afterSwitch?.status?.isEmptyState && afterSwitch?.status?.articleCount === 0) {
+        emptyState = true;
+      }
+      return { ok: true };
     }
+
+    return { ok: false, reason: "tab_not_found" };
+  };
+
+  try {
+    // Prefer canonical standalone URLs first (/i/bookmarks and /<handle>/likes); fall back to /i/history
+    const alreadyOnTarget =
+      (target === "bookmark" && (lastStatus?.pathname?.includes("/bookmarks") || (lastStatus?.pathname === "/i/history" && lastStatus?.collection === "bookmark"))) ||
+      (target === "like" && lastStatus?.pathname?.includes("/likes"));
+
+    let prep;
+    if (alreadyOnTarget) {
+      prep = await ensureReadyForTarget(null);
+    } else if (directUrl) {
+      prep = await ensureReadyForTarget(directUrl);
+    } else {
+      prep = await ensureReadyForTarget("https://x.com/i/history");
+    }
+
+    if (!prep.ok && !prep.rateLimited && !prep.isLogin && directUrl && !catchUpCancelled) {
+      // Fallback to /i/history if direct URL failed
+      prep = await ensureReadyForTarget("https://x.com/i/history");
+    }
+
+    if (!prep.ok) {
+      return {
+        added: 0,
+        updated: 0,
+        scanned: 0,
+        reason: prep.reason || "switch_failed",
+        skipped: true,
+        rateLimited: Boolean(prep.rateLimited),
+        rateLimitReason: prep.rateLimitReason || "",
+        emptyState,
+        status: lastStatus,
+      };
+    }
+    switched = true;
   } catch (err) {
-    switchError = err?.message || "tab_message_failed";
-    // Fallback for Bookmarks: navigate directly to /i/bookmarks if /i/history messaging failed
-    if (target === "bookmark" && !catchUpCancelled) {
-      try {
-        await chrome.tabs.update(tabId, { url: "https://x.com/i/bookmarks" });
-        const loadRes = await waitForTabComplete(tabId, 18000);
-        if (loadRes.ok && !catchUpCancelled) {
-          const ready = await waitForXHistoryReady(loadRes.tabId, 12000);
-          if (ready?.rateLimited) {
-            return { added: 0, updated: 0, scanned: 0, reason: "rate_limited", rateLimited: true, rateLimitReason: ready.rateLimitReason };
-          }
-          await ensureContentScriptOnTab(loadRes.tabId);
-          switched = true;
-          switchError = "";
-        }
-      } catch (fallbackErr) {
-        switchError = fallbackErr?.message || switchError;
-      }
-    }
-    if (!switched) {
-      return { added: 0, updated: 0, scanned: 0, reason: `error: ${switchError}`, skipped: true };
-    }
+    return {
+      added: 0,
+      updated: 0,
+      scanned: 0,
+      reason: `error: ${err?.message || "tab_message_failed"}`,
+      skipped: true,
+      emptyState,
+      status: lastStatus,
+    };
   }
 
   const phaseSeenIds = new Set();
@@ -1104,9 +1210,9 @@ async function runCatchUpPhase(
   let rateLimitReason = "";
 
   if (switched) {
-    await sleepCancellable(randomInt(1500, 2800));
+    await sleepCancellable(randomInt(900, 1800));
     const firstPass = await scrollAndCollectCurrentList(
-      tabId,
+      activeTabId,
       target,
       label,
       token,
@@ -1119,6 +1225,37 @@ async function runCatchUpPhase(
     stopReason = firstPass.reason;
     rateLimited = Boolean(firstPass.rateLimited);
     rateLimitReason = firstPass.rateLimitReason || "";
+
+    // If /i/history yielded 0 tweets and we have a canonical standalone URL we haven't tried yet, retry directly!
+    if (
+      phaseSeenIds.size === 0 &&
+      !emptyState &&
+      !rateLimited &&
+      !catchUpCancelled &&
+      directUrl &&
+      lastStatus?.pathname?.startsWith("/i/history")
+    ) {
+      extLog("info", `catchUp ${target} yielded 0 on /i/history; retrying direct URL`, { directUrl });
+      const retryNav = await navigateAndPrepareXPage(activeTabId, directUrl, { requireArticles: true });
+      activeTabId = retryNav.tabId || activeTabId;
+      lastStatus = retryNav.status || lastStatus;
+      if (retryNav.ok && !retryNav.status?.pathname?.startsWith("/i/history")) {
+        const retryPass = await scrollAndCollectCurrentList(
+          activeTabId,
+          target,
+          label,
+          token,
+          effectiveLimit,
+          phaseSeenIds,
+          { stopAtExisting, collectedArticles }
+        );
+        phaseAdded += retryPass.added;
+        phaseUpdated += retryPass.updated;
+        stopReason = retryPass.reason;
+        rateLimited = Boolean(retryPass.rateLimited);
+        rateLimitReason = retryPass.rateLimitReason || "";
+      }
+    }
   }
 
   return {
@@ -1128,6 +1265,8 @@ async function runCatchUpPhase(
     reason: stopReason,
     rateLimited,
     rateLimitReason,
+    emptyState,
+    status: lastStatus,
   };
 }
 
@@ -1241,9 +1380,9 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
   let ownsCatchUpWindowId = null;
 
   try {
-    const historyUrl = "https://x.com/i/history";
+    const startUrl = "https://x.com/i/history";
     const createProps = {
-      url: historyUrl,
+      url: startUrl,
       active: false,
     };
     if (targetWindow && typeof targetWindow.id === "number") {
@@ -1274,7 +1413,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       catchUpTabId = null;
       try {
         const win = await chrome.windows.create({
-          url: "https://x.com/i/history",
+          url: startUrl,
           type: "popup",
           focused: false,
           width: 1080,
@@ -1296,17 +1435,24 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       }
     }
 
-    // Tier 3 fallback: reuse an already-open /i/history tab non-destructively (never close user's tab!)
+    // Tier 3 fallback: reuse an already-open bookmarks/history tab non-destructively (never close user's tab!)
     if (!loadRes.ok && loadRes.reason === "tab_removed" && !catchUpCancelled) {
-      const existingHistoryTabs = await chrome.tabs
-        .query({ url: ["https://x.com/i/history*", "https://twitter.com/i/history*"] })
+      const existingTabs = await chrome.tabs
+        .query({
+          url: [
+            "https://x.com/i/bookmarks*",
+            "https://twitter.com/i/bookmarks*",
+            "https://x.com/i/history*",
+            "https://twitter.com/i/history*",
+          ],
+        })
         .catch(() => []);
-      if (existingHistoryTabs.length > 0 && typeof existingHistoryTabs[0].id === "number") {
-        catchUpTabId = existingHistoryTabs[0].id;
+      if (existingTabs.length > 0 && typeof existingTabs[0].id === "number") {
+        catchUpTabId = existingTabs[0].id;
         ownsCatchUpTab = false;
         ownsCatchUpWindowId = null;
         loadRes = { ok: true, tabId: catchUpTabId, reason: "reused_existing" };
-        extLog("info", "catchUp reusing existing history tab non-destructively", { tabId: catchUpTabId });
+        extLog("info", "catchUp reusing existing X tab non-destructively", { tabId: catchUpTabId });
       }
     }
 
@@ -1318,15 +1464,18 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       );
     }
 
-    const ready = await waitForXHistoryReady(catchUpTabId, 15000);
+    const ready = await waitForXHistoryReady(catchUpTabId, 16000, { requireArticles: true });
     extLog("info", "catchUp ready check", {
       ready: ready.ready,
       isLogin: Boolean(ready.isLogin),
       rateLimited: Boolean(ready.rateLimited),
       timedOut: Boolean(ready.timedOut),
       pathname: ready.status?.pathname || null,
+      profileLikesUrl: ready.status?.profileLikesUrl || null,
       articleCount: ready.status?.articleCount ?? null,
       tabCount: ready.status?.tabCount ?? null,
+      tabLabels: ready.status?.tabLabels || [],
+      isEmptyState: Boolean(ready.status?.isEmptyState),
     });
     if (ready.cancelled || catchUpCancelled) {
       throw new Error("Cancelled");
@@ -1348,6 +1497,7 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     const bookmarkReport = await runCatchUpPhase(catchUpTabId, "bookmark", token, limit, {
       stopAtExisting,
       collectedArticles: articlesToHydrate,
+      initialStatus: ready?.status || null,
     });
     totalAdded += bookmarkReport.added;
     totalUpdated += bookmarkReport.updated;
@@ -1357,15 +1507,16 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       rateLimitReason = bookmarkReport.rateLimitReason || "error_banner";
     }
 
-    let likeReport = { added: 0, updated: 0, scanned: 0, reason: "skipped" };
+    const resolvedProfileLikesUrl = profileLikesUrl || bookmarkReport.status?.profileLikesUrl || null;
+    let likeReport = { added: 0, updated: 0, scanned: 0, reason: "skipped", emptyState: false };
     if (!catchUpCancelled && !hitRateLimit) {
       // Natural pause before switching from Bookmarks to Likes
-      await sleepCancellable(randomInt(3200, 6200));
+      await sleepCancellable(randomInt(2600, 4800));
     }
     if (!catchUpCancelled && !hitRateLimit) {
       likeReport = await runCatchUpPhase(catchUpTabId, "like", token, limit, {
         stopAtExisting,
-        profileLikesUrl,
+        profileLikesUrl: resolvedProfileLikesUrl,
         collectedArticles: articlesToHydrate,
       });
       totalAdded += likeReport.added;
@@ -1462,16 +1613,50 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
     }
 
     const nowIso = new Date().toISOString();
-    const summary = catchUpCancelled
-      ? `Stopped · +${totalAdded} synced`
-      : totalAdded > 0
-      ? `+${totalAdded} caught up`
-      : "Up to date";
+    const zeroScanFailure =
+      !catchUpCancelled &&
+      totalScanned === 0 &&
+      !(bookmarkReport.emptyState && likeReport.emptyState);
 
     const fmtReason = (r) =>
       r === "limit" ? `cap ${limit}` : r === "caught_up" ? "caught up" : r === "end" ? "end" : r;
     const articleNote = hydratedArticles > 0 ? ` · ${hydratedArticles} article${hydratedArticles === 1 ? "" : "s"} read` : "";
     const detailNote = `Bookmarks ${bookmarkReport.scanned} (${fmtReason(bookmarkReport.reason)}) · Likes ${likeReport.scanned} (${fmtReason(likeReport.reason)})${articleNote}`;
+
+    if (zeroScanFailure) {
+      const zeroErr = "No X posts were readable in the background tab (0 scanned). Open x.com/i/bookmarks to verify X is logged in & loading, then retry.";
+      await chrome.storage.local.set({
+        lastSyncSummary: "0 scanned (check X tab)",
+        lastScheduledSkipReason: "0 posts scanned",
+      });
+      await saveCatchUpState({
+        running: false,
+        phase: "error",
+        message: detailNote,
+        scanned: 0,
+        added: 0,
+        updated: 0,
+        error: zeroErr,
+        finishedAt: nowIso,
+      });
+      extLog("error", "catchUp scanned 0 posts", {
+        bookmarkReason: bookmarkReport.reason,
+        likeReason: likeReport.reason,
+        bookmarkPathname: bookmarkReport.status?.pathname || null,
+        likePathname: likeReport.status?.pathname || null,
+        bookmarkTabs: bookmarkReport.status?.tabLabels || [],
+        likeTabs: likeReport.status?.tabLabels || [],
+        profileLikesUrl: resolvedProfileLikesUrl,
+      });
+      await flushExtensionLogs();
+      return { ok: false, error: zeroErr, added: 0, updated: 0, scanned: 0 };
+    }
+
+    const summary = catchUpCancelled
+      ? `Stopped · +${totalAdded} synced`
+      : totalAdded > 0
+      ? `+${totalAdded} caught up`
+      : "Up to date";
 
     const storagePatch = {
       lastSyncSummary: summary,
@@ -1508,6 +1693,9 @@ async function startBackgroundCatchUp({ reason = "manual" } = {}) {
       deferredArticles,
       bookmarkReason: bookmarkReport.reason,
       likeReason: likeReport.reason,
+      bookmarkPathname: bookmarkReport.status?.pathname || null,
+      likePathname: likeReport.status?.pathname || null,
+      profileLikesUrl: resolvedProfileLikesUrl,
     });
     await flushExtensionLogs();
     return { ok: true, added: totalAdded, updated: totalUpdated, scanned: totalScanned };

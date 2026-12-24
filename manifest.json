@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sottle Capture",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Clip webpages with screenshots and local Agent curation, import browser bookmarks, and sync X posts & arXiv papers into Sottle.",
   "icons": {
     "16": "icons/icon-16.png",

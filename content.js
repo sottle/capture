@@ -95,6 +95,39 @@
     // Ignore
   }
 
+  const TWEET_CARD_SELECTOR = 'article[data-testid="tweet"], [role="article"][data-href*="/status/"]';
+
+  function queryTweetCards(root = document) {
+    const raw = Array.from(root.querySelectorAll(TWEET_CARD_SELECTOR));
+    if (raw.length <= 1) return raw;
+    // Exclude nested quoted-tweet cards so each top-level feed entry is parsed once
+    return raw.filter((el) => {
+      const parentCard = el.parentElement?.closest(TWEET_CARD_SELECTOR);
+      return !parentCard;
+    });
+  }
+
+  function firstTweetCard(root = document) {
+    return queryTweetCards(root)[0] || null;
+  }
+
+  function closestTweetCard(el) {
+    return el?.closest ? el.closest(TWEET_CARD_SELECTOR) : null;
+  }
+
+  function snowflakeToISO(idStr) {
+    try {
+      if (!/^\d{15,22}$/.test(String(idStr || ""))) return null;
+      const ms = Number((BigInt(idStr) >> 22n) + 1288834974657n);
+      if (Number.isFinite(ms) && ms > 1288834974657 && ms < 4102444800000) {
+        return new Date(ms).toISOString();
+      }
+    } catch {
+      // Ignore invalid snowflake
+    }
+    return null;
+  }
+
   function classifyTabLabel(rawText, href = "") {
     const text = String(rawText || "").trim().toLowerCase();
     const link = String(href || "").toLowerCase();
@@ -150,7 +183,7 @@
     }
 
     // Fallback: inspect visible tweet action buttons on /i/history
-    const articles = Array.from(document.querySelectorAll('article[data-testid="tweet"]')).slice(0, 8);
+    const articles = queryTweetCards().slice(0, 8);
     if (articles.length > 0) {
       let bookmarked = 0;
       let liked = 0;
@@ -476,7 +509,7 @@
 
     const isPrimaryDetailArticle =
       /^\/[^/]+\/(?:status|article)\/\d+/.test(window.location.pathname) &&
-      (!article || article === document.querySelector('article[data-testid="tweet"]'));
+      (!article || article === firstTweetCard());
 
     const scopeRoot = article || document.querySelector("main") || document.body;
     const readView =
@@ -602,6 +635,30 @@
       }
     }
 
+    if (!isArticle && article) {
+      const xdsArticleCard = article.querySelector('[class*="group/article-card"]');
+      if (xdsArticleCard && (!quoteContainer || !quoteContainer.contains(xdsArticleCard))) {
+        isArticle = true;
+        xdsArticleCard.querySelectorAll("img").forEach((img) => {
+          const src = img.getAttribute("src");
+          if (isValidMediaUrl(src)) {
+            const upgraded = upgradeImageUrl(src);
+            if (!mediaUrls.includes(upgraded)) mediaUrls.push(upgraded);
+          }
+        });
+        const lines = (xdsArticleCard.innerText || "")
+          .split(/\n+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 2 && s.toLowerCase() !== "article" && s.toLowerCase() !== "x article");
+        if (lines.length > 0) {
+          articleTitle = lines[0];
+          if (lines.length > 1) {
+            articlePreviewText = lines.slice(1).join("\n\n");
+          }
+        }
+      }
+    }
+
     return {
       isArticle,
       articleTitle: articleTitle || null,
@@ -653,16 +710,16 @@
   }
 
   function isPromotedArticle(article) {
-    // Organic posts in feeds always have a <time datetime> permalink; never filter those as ads.
+    // Organic posts in feeds always have a <time datetime> (legacy) or [id$="-time"] (XDS) permalink; never filter those as ads.
     // Note: [data-testid="placementTracking"] wraps organic videos & follow buttons on X, so DO NOT reject by it.
-    const hasTime = Boolean(article.querySelector("time[datetime]"));
+    const hasTime = Boolean(article.querySelector('time[datetime], [id$="-time"]'));
     if (hasTime) return false;
     const onDetailPage = /^\/[^/]+\/status\/\d+/.test(window.location.pathname);
     if (onDetailPage) return false;
 
     const spans = article.querySelectorAll("span");
     for (const s of spans) {
-      if (s.closest('[data-testid="tweetText"]')) continue;
+      if (s.closest('[data-testid="tweetText"], [id$="-text"]')) continue;
       const t = (s.textContent || "").trim();
       if (t === "Ad" || t === "Promoted" || t === "推广" || t === "广告") {
         return true;
@@ -672,6 +729,11 @@
   }
 
   function findQuoteContainer(article, primaryUserNameBox) {
+    // XDS nested quoted tweet card
+    const nestedXds = article.querySelector('[role="article"][data-href*="/status/"]');
+    if (nestedXds && nestedXds !== article) {
+      return nestedXds;
+    }
     const userBoxes = Array.from(article.querySelectorAll('[data-testid="User-Name"]'));
     for (const box of userBoxes) {
       if (box === primaryUserNameBox) continue;
@@ -697,45 +759,62 @@
   function parseArticle(article, collection) {
     if (isPromotedArticle(article)) return null;
 
-    const primaryUserNameBox = article.querySelector('[data-testid="User-Name"]');
+    const primaryUserNameBox =
+      article.querySelector('[data-testid="User-Name"]') ||
+      article.querySelector('[id$="-author"]');
     const quoteContainer = findQuoteContainer(article, primaryUserNameBox);
 
     // Prefer <time datetime> outside the quoted tweet container
     const timeEls = Array.from(article.querySelectorAll("time[datetime]"));
     const timeEl = timeEls.find((t) => !quoteContainer || !quoteContainer.contains(t)) || timeEls[0];
 
-    let statusAnchor = timeEl?.closest("a[href*='/status/']");
-    if (!statusAnchor) {
-      statusAnchor = Array.from(article.querySelectorAll("a[href*='/status/']")).find((a) => {
-        if (quoteContainer && quoteContainer.contains(a)) return false;
-        try {
-          return /^\/[^/]+\/status\/\d+$/.test(new URL(a.href, window.location.origin).pathname);
-        } catch {
-          return false;
-        }
-      });
-    }
-
     let authorHandle = null;
     let id = null;
 
-    if (statusAnchor) {
-      try {
-        const urlObj = new URL(statusAnchor.href, window.location.origin);
-        const match = urlObj.pathname.match(/^\/([^/]+)\/status\/(\d+)/);
-        if (match) {
-          authorHandle = match[1];
-          id = match[2];
+    // 1. XDS direct data-href on the card container (`data-href="/author/status/12345"`)
+    const cardDataHref = article.getAttribute("data-href") || "";
+    if (cardDataHref) {
+      const cardMatch = cardDataHref.match(/^\/([^/]+)\/status\/(\d+)/);
+      if (cardMatch) {
+        authorHandle = cardMatch[1];
+        id = cardMatch[2];
+      }
+    }
+
+    // 2. Legacy or anchor fallback
+    if (!id || !authorHandle) {
+      let statusAnchor =
+        timeEl?.closest("a[href*='/status/']") ||
+        article.querySelector('a[id$="-time"][href*="/status/"]');
+      if (!statusAnchor) {
+        statusAnchor = Array.from(article.querySelectorAll("a[href*='/status/']")).find((a) => {
+          if (quoteContainer && quoteContainer.contains(a)) return false;
+          try {
+            return /^\/[^/]+\/status\/\d+$/.test(new URL(a.href, window.location.origin).pathname);
+          } catch {
+            return false;
+          }
+        });
+      }
+
+      if (statusAnchor) {
+        try {
+          const urlObj = new URL(statusAnchor.href, window.location.origin);
+          const match = urlObj.pathname.match(/^\/([^/]+)\/status\/(\d+)/);
+          if (match) {
+            authorHandle = match[1];
+            id = match[2];
+          }
+        } catch {
+          // Ignore malformed href
         }
-      } catch {
-        // Ignore malformed href
       }
     }
 
     // Fallback on focused tweet detail pages where the primary tweet may omit a link around <time>
     if (!id) {
       const pageMatch = window.location.pathname.match(/^\/([^/]+)\/(?:status|article)\/(\d+)/);
-      if (pageMatch && article === document.querySelector('article[data-testid="tweet"]')) {
+      if (pageMatch && article === firstTweetCard()) {
         authorHandle = pageMatch[1];
         id = pageMatch[2];
       }
@@ -744,23 +823,28 @@
     if (!id || !authorHandle) return null;
 
     const url = `https://x.com/${authorHandle}/status/${id}`;
-    const createdAt = timeEl?.getAttribute("datetime") || new Date().toISOString();
+    const createdAt =
+      timeEl?.getAttribute("datetime") ||
+      snowflakeToISO(id) ||
+      new Date().toISOString();
 
     let authorName = null;
     if (primaryUserNameBox) {
-      const firstSpan = primaryUserNameBox.querySelector("a span span, a span");
-      if (firstSpan && firstSpan.textContent) {
-        const cleaned = firstSpan.textContent.trim();
+      const nameCandidate = primaryUserNameBox.querySelector("a span span, a div, a span");
+      if (nameCandidate && nameCandidate.textContent) {
+        const cleaned = nameCandidate.textContent.trim();
         if (cleaned && !cleaned.startsWith("@")) {
           authorName = cleaned;
         }
       }
     }
 
-    // Separate main tweet text from quoted tweet text
-    const allTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
+    // Separate main tweet text from quoted tweet text (supports both legacy [data-testid="tweetText"] and XDS [id$="-text"])
+    const allTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"], [id$="-text"]'));
     const mainTextNode = allTextNodes.find((n) => !quoteContainer || !quoteContainer.contains(n));
-    const quotedTextNode = quoteContainer ? quoteContainer.querySelector('[data-testid="tweetText"]') : null;
+    const quotedTextNode = quoteContainer
+      ? quoteContainer.querySelector('[data-testid="tweetText"], [id$="-text"]')
+      : null;
 
     const text = mainTextNode ? extractTweetText(mainTextNode).trim() : "";
     const quotedText = quotedTextNode ? extractTweetText(quotedTextNode).trim() : null;
@@ -802,7 +886,9 @@
     let hasAnimatedMedia = false;
 
     const collectMedia = (root) => {
-      root.querySelectorAll('[data-testid="tweetPhoto"] img').forEach((img) => {
+      root.querySelectorAll(
+        '[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media/"], img[src*="pbs.twimg.com/ext_tw_video_thumb/"], img[src*="pbs.twimg.com/amplify_video_thumb/"], img[src*="pbs.twimg.com/card_img/"]'
+      ).forEach((img) => {
         if (quoteContainer && root === article && quoteContainer.contains(img)) return;
         const src = img.getAttribute("src");
         if (isValidMediaUrl(src)) {
@@ -883,7 +969,7 @@
     const authorHandle = pageMatch[1];
     const id = pageMatch[2];
 
-    const allArticles = Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
+    const allArticles = queryTweetCards();
     let matchedIndex = -1;
     let parsedPrimary = null;
 
@@ -1039,11 +1125,15 @@
 
     if (!settings.autoCaptureEnabled) return;
 
-    const likeBtn = target.closest('[data-testid="like"]');
-    const bookmarkBtn = target.closest('[data-testid="bookmark"]');
+    const likeBtn =
+      target.closest('[data-testid="like"]') ||
+      target.closest('button[aria-label*="Like"], button[aria-label*="喜欢"]');
+    const bookmarkBtn =
+      target.closest('[data-testid="bookmark"]') ||
+      target.closest('button[aria-label*="Bookmark"], button[aria-label*="书签"]');
     if (!likeBtn && !bookmarkBtn) return;
 
-    const article = (likeBtn || bookmarkBtn).closest('article[data-testid="tweet"]');
+    const article = closestTweetCard(likeBtn || bookmarkBtn);
     const collection = bookmarkBtn ? "bookmark" : "like";
     const tweet = article ? parseArticle(article, collection) : parseCurrentArticlePage(collection);
     if (!tweet) return;
@@ -1101,7 +1191,7 @@
 
     // Only inspect UI chrome outside tweet articles so posts mentioning "rate limit" never trigger false positives
     for (const btn of main.querySelectorAll('button, [role="button"]')) {
-      if (btn.closest('article[data-testid="tweet"]')) continue;
+      if (closestTweetCard(btn)) continue;
       const t = (btn.textContent || "").trim().toLowerCase();
       if (t === "retry" || t === "try again" || t === "重试" || t === "再试一次") {
         return { blocked: true, reason: "retry_prompt" };
@@ -1109,7 +1199,7 @@
     }
 
     for (const el of main.querySelectorAll('span, div[dir="ltr"], div[dir="auto"]')) {
-      if (el.closest('article[data-testid="tweet"]')) continue;
+      if (closestTweetCard(el)) continue;
       if (el.children.length > 2) continue;
       const t = (el.textContent || "").trim().toLowerCase();
       if (!t || t.length > 140) continue;
@@ -1150,7 +1240,7 @@
 
     const fresh = [];
     const sentKeys = [];
-    for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+    for (const article of queryTweetCards()) {
       const parsed = parseArticle(article, col);
       if (!parsed) continue;
       const key = `${col}:${parsed.id}`;
@@ -1283,7 +1373,7 @@
   // 3. Manual popup helpers & rescan trigger
   function collectVisibleMap(targetMap) {
     const collection = detectPageCollection();
-    for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+    for (const article of queryTweetCards()) {
       const parsed = parseArticle(article, collection);
       if (parsed && !targetMap.has(parsed.id)) {
         targetMap.set(parsed.id, parsed);
@@ -1326,7 +1416,7 @@
       passiveScanSuppressed = true;
       const map = new Map();
       const col = msg.collection || detectPageCollection();
-      for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+      for (const article of queryTweetCards()) {
         const parsed = parseArticle(article, col);
         if (parsed && !map.has(parsed.id)) {
           map.set(parsed.id, parsed);
@@ -1369,8 +1459,9 @@
 
       const snapshotIds = () => {
         const ids = [];
-        for (const a of document.querySelectorAll('article[data-testid="tweet"] a[href*="/status/"]')) {
-          ids.push(a.getAttribute("href") || "");
+        for (const card of queryTweetCards()) {
+          const h = card.getAttribute("data-href") || card.querySelector('a[href*="/status/"]')?.getAttribute("href") || "";
+          if (h) ids.push(h);
         }
         return ids.join("|");
       };
@@ -1410,7 +1501,7 @@
 
         const map = new Map();
         const col = explicitCol || detectPageCollection();
-        for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+        for (const article of queryTweetCards()) {
           const parsed = parseArticle(article, col);
           if (parsed && !map.has(parsed.id)) {
             map.set(parsed.id, parsed);
@@ -1485,7 +1576,7 @@
 
       let matchedEl = null;
       for (const el of candidates) {
-        if (el.closest('article[data-testid="tweet"]')) continue;
+        if (closestTweetCard(el)) continue;
         const text = (el.textContent || "").trim();
         if (text.length > 28) continue;
         const href = el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "";
@@ -1505,15 +1596,17 @@
         return true;
       }
 
-      const prevFirstHref =
-        document.querySelector('article[data-testid="tweet"] a[href*="/status/"]')?.getAttribute("href") || "";
+      const firstStatusHref = () => {
+        const c = firstTweetCard();
+        return c ? (c.getAttribute("data-href") || c.querySelector('a[href*="/status/"]')?.getAttribute("href") || "") : "";
+      };
+      const prevFirstHref = firstStatusHref();
 
       matchedEl.click();
       const startedAt = Date.now();
       const poll = () => {
         const nowCol = detectPageCollection();
-        const firstHref =
-          document.querySelector('article[data-testid="tweet"] a[href*="/status/"]')?.getAttribute("href") || "";
+        const firstHref = firstStatusHref();
         const isLoading = Boolean(document.querySelector('main [role="progressbar"]'));
         const contentSwapped = Boolean(firstHref && firstHref !== prevFirstHref);
         if (nowCol === target && !isLoading && (contentSwapped || Date.now() - startedAt > 2500)) {
@@ -1595,10 +1688,27 @@
         pathname.includes("/login") ||
         pathname.includes("/flow/login") ||
         Boolean(document.querySelector('input[autocomplete="username"]'));
-      const articleCount = document.querySelectorAll('article[data-testid="tweet"]').length;
-      const tabCount = document.querySelectorAll('[role="tab"]').length;
-      const profileHref =
+      const articleCount = queryTweetCards().length;
+      const tabEls = Array.from(document.querySelectorAll('[role="tab"]'));
+      const tabCount = tabEls.length;
+      const tabLabels = tabEls.slice(0, 8).map((el) => ({
+        text: (el.textContent || "").trim().slice(0, 40),
+        href: el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "",
+        selected: el.getAttribute("aria-selected") === "true",
+      }));
+      const isEmptyState = Boolean(document.querySelector('[data-testid="emptyState"]'));
+      const isLoading = Boolean(document.querySelector('main [role="progressbar"]'));
+
+      let profileHref =
         document.querySelector('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute("href") || "";
+      if (!profileHref || !/^\/[A-Za-z0-9_]{1,30}$/.test(profileHref)) {
+        const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+        const switcherText = switcher?.textContent || "";
+        const handleMatch = switcherText.match(/@([A-Za-z0-9_]{1,30})/);
+        if (handleMatch) {
+          profileHref = `/${handleMatch[1]}`;
+        }
+      }
       const profileLikesUrl =
         profileHref && /^\/[A-Za-z0-9_]{1,30}$/.test(profileHref)
           ? `https://x.com${profileHref}/likes`
@@ -1614,6 +1724,9 @@
         collection: detectPageCollection() || (isHistoryPage() ? "history" : "timeline"),
         articleCount,
         tabCount,
+        tabLabels,
+        isEmptyState,
+        isLoading,
       });
       return true;
     }
