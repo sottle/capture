@@ -121,6 +121,9 @@ const DEFAULT_SETTINGS = {
   themeMode: "system",
   defaultCaptureScreenshot: true,
   defaultAgentCurate: true,
+  installedCaptureRecipes: [],
+  recipeSyncStates: {},
+  lastRecipesFetchAt: 0,
 };
 
 function bridgeHeaders(token, withJson = false) {
@@ -363,6 +366,8 @@ chrome.runtime.onInstalled.addListener(() => {
   syncCatchUpAlarm();
   injectIntoOpenXTabs();
   clearStaleCatchUpState();
+  clearStaleRecipeSyncStates();
+  syncCaptureRecipesFromBridge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -370,7 +375,9 @@ chrome.runtime.onStartup.addListener(() => {
   syncCatchUpAlarm();
   injectIntoOpenXTabs();
   clearStaleCatchUpState();
+  clearStaleRecipeSyncStates();
   flushQueue();
+  syncCaptureRecipesFromBridge();
   setTimeout(() => {
     maybeRunScheduledCatchUp({ trigger: "startup" });
   }, 3000);
@@ -380,6 +387,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     flushQueue().finally(() => {
       maybeRunScheduledCatchUp({ trigger: "watchdog" });
+      maybeRunScheduledRecipeSyncs();
     });
   } else if (alarm.name === CATCHUP_ALARM_NAME) {
     maybeRunScheduledCatchUp({ trigger: "catchup_alarm", ignoreRetryBackoff: true });
@@ -1880,5 +1888,724 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // MARK: - Declarative Capture Plugin Recipes Messages
+
+  if (msg.type === "SOTTLE_SYNC_RECIPES") {
+    syncCaptureRecipesFromBridge({ force: true })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "sync_recipes_failed" }));
+    return true;
+  }
+
+  if (msg.type === "SOTTLE_GET_RECIPE_STATES") {
+    getState()
+      .then(async (s) => {
+        const recipes = Array.isArray(s.installedCaptureRecipes) ? s.installedCaptureRecipes : [];
+        const states = s.recipeSyncStates || {};
+        const enriched = await Promise.all(
+          recipes.map(async (env) => ({
+            ...env,
+            hasPermission: await hasHostPermissionForRecipe(env),
+            syncState: states[env.pluginId] || makeDefaultRecipeSyncState(),
+          }))
+        );
+        sendResponse({ ok: true, recipes: enriched });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message }));
+    return true;
+  }
+
+  if (msg.type === "SOTTLE_RECIPE_CAPTURE_ITEMS") {
+    handleRecipeCapturedItems(msg.pluginId, msg.sourceType, msg.items, {
+      skipIfExisting: Boolean(msg.skipIfExisting),
+      upgradeOnlyIfExisting: Boolean(msg.upgradeOnlyIfExisting),
+    })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message }));
+    return true;
+  }
+
+  if (msg.type === "SOTTLE_START_RECIPE_SYNC") {
+    startRecipeCatchUp(msg.pluginId, { reason: "manual" });
+    sendResponse({ ok: true, started: true });
+    return true;
+  }
+
+  if (msg.type === "SOTTLE_STOP_RECIPE_SYNC") {
+    if (msg.pluginId) {
+      recipeSyncCancelledIds.add(msg.pluginId);
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (msg.type === "SOTTLE_UPDATE_RECIPE_SCHEDULE") {
+    updateRecipeSchedule(msg.pluginId, Number(msg.minutes ?? 0))
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message }));
+    return true;
+  }
+
   return false;
 });
+
+// MARK: - Declarative Capture Plugin Engine (MV3 Dynamic Registration + Anti-Risk Catch-Up)
+
+const RECIPE_SCRIPT_ID = "sottle-recipe-engine";
+const activeRecipeSyncIds = new Set();
+const recipeSyncCancelledIds = new Set();
+
+function makeDefaultRecipeSyncState() {
+  return {
+    running: false,
+    phase: "",
+    message: "",
+    scanned: 0,
+    added: 0,
+    updated: 0,
+    hydrated: 0,
+    error: "",
+    startedAt: null,
+    finishedAt: null,
+    lastSyncAt: null,
+    cooldownUntil: null,
+    autoIntervalMinutes: 0,
+    nextRunAt: null,
+  };
+}
+
+async function getRecipeSyncState(pluginId) {
+  const s = await getState();
+  const map = s.recipeSyncStates || {};
+  return { ...makeDefaultRecipeSyncState(), ...(map[pluginId] || {}) };
+}
+
+async function saveRecipeSyncState(pluginId, patch) {
+  const s = await getState();
+  const map = { ...(s.recipeSyncStates || {}) };
+  const next = { ...makeDefaultRecipeSyncState(), ...(map[pluginId] || {}), ...patch };
+  map[pluginId] = next;
+  await chrome.storage.local.set({ recipeSyncStates: map });
+  return next;
+}
+
+async function clearStaleRecipeSyncStates() {
+  const s = await getState();
+  const map = { ...(s.recipeSyncStates || {}) };
+  let changed = false;
+  for (const [pid, st] of Object.entries(map)) {
+    if (st && st.running && !activeRecipeSyncIds.has(pid)) {
+      map[pid] = {
+        ...makeDefaultRecipeSyncState(),
+        ...st,
+        running: false,
+        message: "Stopped",
+        finishedAt: new Date().toISOString(),
+      };
+      changed = true;
+    }
+  }
+  if (changed) {
+    await chrome.storage.local.set({ recipeSyncStates: map });
+  }
+}
+
+function getRecipeMatchPatterns(envelope) {
+  const raw =
+    Array.isArray(envelope?.matchPatterns) && envelope.matchPatterns.length > 0
+      ? envelope.matchPatterns
+      : (envelope?.domains || envelope?.recipe?.domains || []).map((d) => `https://${d}/*`);
+  return Array.from(new Set(raw.filter((p) => typeof p === "string" && p.startsWith("https://"))));
+}
+
+async function hasHostPermissionForRecipe(envelope) {
+  const origins = getRecipeMatchPatterns(envelope);
+  if (origins.length === 0) return false;
+  return new Promise((resolve) => {
+    chrome.permissions.contains({ origins }, (granted) => resolve(Boolean(granted)));
+  });
+}
+
+async function registerGrantedRecipeContentScripts(recipes) {
+  const grantedMatches = [];
+  for (const env of recipes || []) {
+    if (await hasHostPermissionForRecipe(env)) {
+      for (const pat of getRecipeMatchPatterns(env)) {
+        if (!grantedMatches.includes(pat)) grantedMatches.push(pat);
+      }
+    }
+  }
+
+  try {
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [RECIPE_SCRIPT_ID] });
+    if (existing && existing.length > 0) {
+      await chrome.scripting.unregisterContentScripts({ ids: [RECIPE_SCRIPT_ID] });
+    }
+    if (grantedMatches.length > 0) {
+      await chrome.scripting.registerContentScripts([
+        {
+          id: RECIPE_SCRIPT_ID,
+          matches: grantedMatches,
+          js: ["recipe-content.js"],
+          runAt: "document_idle",
+          persistAcrossSessions: true,
+        },
+      ]);
+      // Also inject into already-open tabs matching granted patterns
+      try {
+        const openTabs = await chrome.tabs.query({ url: grantedMatches });
+        for (const tab of openTabs) {
+          if (tab.id) {
+            chrome.scripting
+              .executeScript({ target: { tabId: tab.id }, files: ["recipe-content.js"] })
+              .catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore query issues
+      }
+    }
+  } catch (err) {
+    extLog("warn", "registerGrantedRecipeContentScripts failed", { error: err?.message });
+  }
+}
+
+async function syncCaptureRecipesFromBridge({ force = false } = {}) {
+  const state = await getState();
+  const token = state.sottleToken || "";
+  if (!token) return { ok: false, reason: "no_token", recipes: [] };
+  if (!force && Date.now() - Number(state.lastRecipesFetchAt || 0) < 30_000) {
+    return { ok: true, recipes: state.installedCaptureRecipes || [] };
+  }
+
+  try {
+    const resp = await fetchWithTimeout(
+      `${BRIDGE_BASE}/v1/capture/recipes`,
+      { headers: bridgeHeaders(token) },
+      4000
+    );
+    if (!resp.ok) return { ok: false, reason: `HTTP ${resp.status}`, recipes: state.installedCaptureRecipes || [] };
+    const data = await resp.json();
+    const recipes = Array.isArray(data.recipes) ? data.recipes : [];
+    await chrome.storage.local.set({
+      installedCaptureRecipes: recipes,
+      lastRecipesFetchAt: Date.now(),
+    });
+    await registerGrantedRecipeContentScripts(recipes);
+    return { ok: true, recipes };
+  } catch (err) {
+    return { ok: false, reason: err?.message || "offline", recipes: state.installedCaptureRecipes || [] };
+  }
+}
+
+async function checkExistingSourceIdsOnBridge(sourceType, sourceIds, token) {
+  const matched = new Set();
+  if (!token || !sourceType || !Array.isArray(sourceIds) || sourceIds.length === 0) return matched;
+  const CHUNK = 80;
+  try {
+    for (let i = 0; i < sourceIds.length; i += CHUNK) {
+      const chunk = sourceIds.slice(i, i + CHUNK);
+      const resp = await fetchWithTimeout(
+        `${BRIDGE_BASE}/v1/items?source=${encodeURIComponent(sourceType)}&source_ids=${encodeURIComponent(chunk.join(","))}`,
+        { headers: bridgeHeaders(token) },
+        5000
+      );
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      for (const id of data.existingIds || []) matched.add(id);
+    }
+  } catch {
+    // Non-fatal
+  }
+  return matched;
+}
+
+async function postRecipeItemsToBridge(sourceType, pluginId, items, token) {
+  if (!items || items.length === 0) return { added: 0, updated: 0 };
+  const resp = await fetchWithTimeout(
+    `${BRIDGE_BASE}/v1/items`,
+    {
+      method: "POST",
+      headers: bridgeHeaders(token, true),
+      body: JSON.stringify({
+        sourceType,
+        pluginId,
+        curate: false,
+        items,
+      }),
+    },
+    30000
+  );
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    // non-json
+  }
+  if (!resp.ok) {
+    throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+  }
+  return { added: data.added || 0, updated: data.updated || 0 };
+}
+
+async function handleRecipeCapturedItems(pluginId, sourceType, items, { skipIfExisting = false, upgradeOnlyIfExisting = false } = {}) {
+  const valid = (Array.isArray(items) ? items : []).filter((it) => it && it.sourceId);
+  if (valid.length === 0) return { ok: true, added: 0, updated: 0 };
+  const state = await getState();
+  const token = state.sottleToken || "";
+  if (!token) return { ok: false, reason: "no_token" };
+
+  let targetItems = valid;
+  if (skipIfExisting || upgradeOnlyIfExisting) {
+    const existing = await checkExistingSourceIdsOnBridge(
+      sourceType,
+      valid.map((it) => it.sourceId),
+      token
+    );
+    if (upgradeOnlyIfExisting) {
+      targetItems = valid.filter((it) => existing.has(it.sourceId));
+    } else if (skipIfExisting) {
+      targetItems = valid.filter((it) => !existing.has(it.sourceId));
+    }
+  }
+  if (targetItems.length === 0) {
+    return { ok: true, added: 0, updated: 0, skipped: valid.length };
+  }
+
+  const report = await postRecipeItemsToBridge(sourceType, pluginId, targetItems, token);
+  if (report.added > 0 || report.updated > 0) {
+    extLog("info", `recipe capture (${pluginId})`, {
+      sourceType,
+      added: report.added,
+      updated: report.updated,
+    });
+  }
+  return { ok: true, ...report };
+}
+
+async function ensureRecipeContentScriptOnTab(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["recipe-content.js"],
+    });
+  } catch {
+    // Already injected or restricted
+  }
+}
+
+async function updateRecipeSchedule(pluginId, minutes) {
+  const cleanMinutes = Number.isFinite(minutes) && minutes >= 60 ? minutes : 0;
+  const nextRunAt =
+    cleanMinutes > 0
+      ? new Date(computeJitteredNextRunMs(Date.now(), cleanMinutes)).toISOString()
+      : null;
+  const st = await saveRecipeSyncState(pluginId, {
+    autoIntervalMinutes: cleanMinutes,
+    nextRunAt,
+  });
+  return { ok: true, syncState: st };
+}
+
+async function maybeRunScheduledRecipeSyncs() {
+  const state = await getState();
+  if (!state.sottleToken) return;
+  // Refresh recipes quietly every ~5 minutes
+  if (Date.now() - Number(state.lastRecipesFetchAt || 0) > 5 * 60 * 1000) {
+    await syncCaptureRecipesFromBridge();
+  }
+  const latest = await getState();
+  const recipes = Array.isArray(latest.installedCaptureRecipes) ? latest.installedCaptureRecipes : [];
+  const states = latest.recipeSyncStates || {};
+  const now = Date.now();
+
+  for (const env of recipes) {
+    if (activeRecipeSyncIds.has(env.pluginId)) continue;
+    const st = states[env.pluginId] || makeDefaultRecipeSyncState();
+    if (!st.autoIntervalMinutes || st.autoIntervalMinutes < 60) continue;
+    const cooldownMs = parseTimestampMs(st.cooldownUntil);
+    if (cooldownMs !== null && cooldownMs > now) continue;
+    const nextMs = parseTimestampMs(st.nextRunAt);
+    if (nextMs !== null && now >= nextMs) {
+      if (await hasHostPermissionForRecipe(env)) {
+        startRecipeCatchUp(env.pluginId, { reason: "scheduled" });
+        break; // Run at most one recipe sync at a time
+      }
+    }
+  }
+}
+
+async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
+  if (!pluginId || activeRecipeSyncIds.has(pluginId)) {
+    return { ok: false, error: "Already syncing" };
+  }
+  activeRecipeSyncIds.add(pluginId);
+  recipeSyncCancelledIds.delete(pluginId);
+
+  let managedWindowId = null;
+  let managedTabId = null;
+  let totalScanned = 0;
+  let totalAdded = 0;
+  let totalUpdated = 0;
+  let totalHydrated = 0;
+
+  const isCancelled = () => recipeSyncCancelledIds.has(pluginId);
+  const sleepRecipe = async (ms) => {
+    const end = Date.now() + Math.max(0, ms);
+    while (!isCancelled() && Date.now() < end) {
+      await sleep(Math.min(250, Math.max(0, end - Date.now())));
+    }
+  };
+
+  try {
+    const state = await getState();
+    const token = state.sottleToken || "";
+    if (!token) throw new Error("Pair Sottle in Settings first.");
+
+    const health = await checkBridgeOnline(token);
+    if (!health.ok) throw new Error("Sottle.app is offline.");
+
+    let recipes = Array.isArray(state.installedCaptureRecipes) ? state.installedCaptureRecipes : [];
+    let envelope = recipes.find((r) => r.pluginId === pluginId);
+    if (!envelope) {
+      const synced = await syncCaptureRecipesFromBridge({ force: true });
+      recipes = synced.recipes || [];
+      envelope = recipes.find((r) => r.pluginId === pluginId);
+    }
+    if (!envelope) throw new Error(`Capture plugin "${pluginId}" is not enabled in Sottle.`);
+
+    const hasPerm = await hasHostPermissionForRecipe(envelope);
+    if (!hasPerm) {
+      throw new Error(`Grant browser site access for ${(envelope.domains || []).join(", ")} first.`);
+    }
+
+    const prevSyncState = await getRecipeSyncState(pluginId);
+    const cooldownMs = parseTimestampMs(prevSyncState.cooldownUntil);
+    if (cooldownMs !== null && cooldownMs > Date.now()) {
+      const mins = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60_000));
+      throw new Error(`Anti-risk cooldown active (~${mins}m remaining).`);
+    }
+
+    const recipe = envelope.recipe || {};
+    const anti = recipe.antiRisk || {};
+    const initialSettleMin = Number(anti.initialSettleMinMs || 2000);
+    const initialSettleMax = Number(anti.initialSettleMaxMs || 3400);
+    const scrollDelayMin = Number(anti.scrollDelayMinMs || 1700);
+    const scrollDelayMax = Number(anti.scrollDelayMaxMs || 3600);
+    const scrollStepMin = Number(anti.scrollStepMinPx || 520);
+    const scrollStepMax = Number(anti.scrollStepMaxPx || 980);
+    const readingPauseEvery = Number(anti.readingPauseEvery || 5);
+    const readingPauseMin = Number(anti.readingPauseMinMs || 3200);
+    const readingPauseMax = Number(anti.readingPauseMaxMs || 6200);
+    const modalDelayMin = Number(anti.modalDelayMinMs || 4500);
+    const modalDelayMax = Number(anti.modalDelayMaxMs || 8500);
+    const maxItemsPerCol = Number(anti.maxItemsPerCollection || 80);
+    const maxHydrations = Number(anti.maxHydrationsPerRun || 5);
+    const stopAfterExisting = Number(anti.stopAfterConsecutiveExisting || 5);
+    const cooldownMinutes = Number(anti.cooldownMinutes || 60);
+
+    await saveRecipeSyncState(pluginId, {
+      running: true,
+      phase: "opening",
+      message: `Opening ${envelope.name}…`,
+      scanned: 0,
+      added: 0,
+      updated: 0,
+      hydrated: 0,
+      error: "",
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    });
+
+    const entryUrl = recipe?.profile?.entryUrl || `https://${(envelope.domains || [])[0] || ""}/`;
+    const popupWin = await chrome.windows.create({
+      url: entryUrl,
+      type: "popup",
+      focused: false,
+      width: 1120,
+      height: 860,
+    });
+    managedWindowId = popupWin?.id ?? null;
+    managedTabId = popupWin?.tabs?.[0]?.id ?? null;
+    if (managedTabId === null) throw new Error("Unable to open background window.");
+    managedBackgroundTabIds.add(managedTabId);
+
+    const loadRes = await waitForTabComplete(managedTabId, 20000);
+    if (!loadRes.ok) throw new Error(`Timed out loading ${envelope.name}.`);
+    managedTabId = loadRes.tabId;
+    managedBackgroundTabIds.add(managedTabId);
+
+    // Human initial settle delay (avoids instant <50ms bot interaction signals)
+    await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
+    if (isCancelled()) throw new Error("Cancelled");
+
+    await ensureRecipeContentScriptOnTab(managedTabId);
+
+    // Resolve logged-in userId (retry a few times while SPA sidebar mounts)
+    let userId = null;
+    let lastPing = null;
+    for (let attempt = 0; attempt < 10 && !isCancelled(); attempt += 1) {
+      try {
+        lastPing = await chrome.tabs.sendMessage(managedTabId, {
+          type: "SOTTLE_RECIPE_PING",
+          envelope,
+        });
+        if (lastPing?.risk?.blocked) {
+          throw new Error(`RISK_BLOCKED:${lastPing.risk.reason}`);
+        }
+        if (lastPing?.risk?.isLogin) {
+          throw new Error(`Please sign in to ${envelope.name} in Chrome first.`);
+        }
+        if (lastPing?.userId) {
+          userId = lastPing.userId;
+          break;
+        }
+      } catch (pingErr) {
+        if (String(pingErr?.message || "").startsWith("RISK_BLOCKED:") || String(pingErr?.message || "").includes("sign in")) {
+          throw pingErr;
+        }
+      }
+      await sleepRecipe(900);
+    }
+
+    if (!userId && (recipe.collections || []).some((c) => String(c.urlTemplate || "").includes("{userId}"))) {
+      throw new Error(`Not signed in to ${envelope.name}. Open ${entryUrl} in Chrome, sign in, then retry.`);
+    }
+
+    const collections = Array.isArray(recipe.collections) ? recipe.collections : [];
+    let remainingHydrationBudget = maxHydrations;
+
+    for (let colIdx = 0; colIdx < collections.length; colIdx += 1) {
+      if (isCancelled()) break;
+      const col = collections[colIdx];
+      const targetUrl = String(col.urlTemplate || "").replace("{userId}", encodeURIComponent(userId || ""));
+      if (!targetUrl) continue;
+
+      await saveRecipeSyncState(pluginId, {
+        phase: col.id,
+        message: `Loading ${col.nativeLabel || col.label}…`,
+      });
+
+      await chrome.tabs.update(managedTabId, { url: targetUrl });
+      const colLoad = await waitForTabComplete(managedTabId, 20000);
+      if (!colLoad.ok) throw new Error(`Timed out loading ${col.label}.`);
+      managedTabId = colLoad.tabId;
+      managedBackgroundTabIds.add(managedTabId);
+
+      // Human settle delay before scanning cards
+      await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
+      if (isCancelled()) break;
+      await ensureRecipeContentScriptOnTab(managedTabId);
+
+      // Wait briefly for feed cards to mount in the SPA
+      for (let w = 0; w < 8 && !isCancelled(); w += 1) {
+        const ping = await chrome.tabs.sendMessage(managedTabId, {
+          type: "SOTTLE_RECIPE_PING",
+          envelope,
+        });
+        if (ping?.risk?.blocked) throw new Error(`RISK_BLOCKED:${ping.risk.reason}`);
+        if (ping?.risk?.isLogin) throw new Error(`Please sign in to ${envelope.name} in Chrome first.`);
+        if ((ping?.cardCount || 0) > 0) break;
+        await sleepRecipe(750);
+      }
+
+      const seenInCollection = new Set();
+      const newIdsToHydrate = [];
+      let consecutiveExisting = 0;
+      let stagnantRounds = 0;
+      let scrollSteps = 0;
+
+      while (!isCancelled() && seenInCollection.size < maxItemsPerCol && stagnantRounds < 4) {
+        const scan = await chrome.tabs.sendMessage(managedTabId, {
+          type: "SOTTLE_RECIPE_SCAN_CARDS",
+          envelope,
+          collection: col,
+        });
+        if (scan?.risk?.blocked) throw new Error(`RISK_BLOCKED:${scan.risk.reason}`);
+        if (scan?.risk?.isLogin) throw new Error(`Please sign in to ${envelope.name} in Chrome first.`);
+
+        const visible = Array.isArray(scan?.items) ? scan.items : [];
+        const freshBatch = [];
+        for (const it of visible) {
+          if (it?.sourceId && !seenInCollection.has(it.sourceId)) {
+            seenInCollection.add(it.sourceId);
+            freshBatch.push(it);
+          }
+        }
+
+        if (freshBatch.length > 0) {
+          stagnantRounds = 0;
+          totalScanned += freshBatch.length;
+          const existingIds = await checkExistingSourceIdsOnBridge(
+            envelope.sourceType,
+            freshBatch.map((it) => it.sourceId),
+            token
+          );
+          const toInsert = [];
+          for (const it of freshBatch) {
+            if (existingIds.has(it.sourceId)) {
+              consecutiveExisting += 1;
+            } else {
+              consecutiveExisting = 0;
+              toInsert.push(it);
+              if (newIdsToHydrate.length < remainingHydrationBudget) {
+                newIdsToHydrate.push(it.sourceId);
+              }
+            }
+          }
+
+          if (toInsert.length > 0) {
+            const rep = await postRecipeItemsToBridge(envelope.sourceType, pluginId, toInsert, token);
+            totalAdded += rep.added;
+            totalUpdated += rep.updated;
+          }
+
+          await saveRecipeSyncState(pluginId, {
+            scanned: totalScanned,
+            added: totalAdded,
+            updated: totalUpdated,
+            message: `${col.nativeLabel || col.label} · ${seenInCollection.size} checked · +${totalAdded} new`,
+          });
+
+          if (consecutiveExisting >= stopAfterExisting) {
+            extLog("info", `recipe early-stop (${pluginId}/${col.id})`, { consecutiveExisting, scanned: seenInCollection.size });
+            break;
+          }
+        } else {
+          stagnantRounds += 1;
+        }
+
+        // Scroll step with human pacing & periodic reading pauses
+        scrollSteps += 1;
+        const stepPx = randomInt(scrollStepMin, scrollStepMax);
+        const stepRes = await chrome.tabs.sendMessage(managedTabId, {
+          type: "SOTTLE_RECIPE_SCROLL_STEP",
+          envelope,
+          stepPx,
+        });
+        if (stepRes?.risk?.blocked) throw new Error(`RISK_BLOCKED:${stepRes.risk.reason}`);
+        if (stepRes?.atBottom && freshBatch.length === 0) {
+          stagnantRounds += 1;
+        }
+
+        if (readingPauseEvery > 0 && scrollSteps % readingPauseEvery === 0) {
+          await sleepRecipe(randomInt(readingPauseMin, readingPauseMax));
+        } else {
+          await sleepRecipe(randomInt(scrollDelayMin, scrollDelayMax));
+        }
+      }
+
+      // In-page modal hydration for newly discovered cards (using already-signed card xsec_token!)
+      if (!isCancelled() && newIdsToHydrate.length > 0 && remainingHydrationBudget > 0) {
+        const batchHydrate = newIdsToHydrate.slice(0, remainingHydrationBudget);
+        for (let h = 0; h < batchHydrate.length && !isCancelled(); h += 1) {
+          const nid = batchHydrate[h];
+          await saveRecipeSyncState(pluginId, {
+            phase: "hydrating",
+            message: `Reading note details (${h + 1}/${batchHydrate.length})…`,
+          });
+          const hRes = await chrome.tabs.sendMessage(managedTabId, {
+            type: "SOTTLE_RECIPE_HYDRATE_MODAL",
+            envelope,
+            noteId: nid,
+            collection: col,
+          });
+          if (hRes?.risk?.blocked) throw new Error(`RISK_BLOCKED:${hRes.risk.reason}`);
+          if (hRes?.ok && hRes.item) {
+            await postRecipeItemsToBridge(envelope.sourceType, pluginId, [hRes.item], token);
+            totalHydrated += 1;
+            remainingHydrationBudget -= 1;
+            await saveRecipeSyncState(pluginId, { hydrated: totalHydrated });
+          }
+          if (h + 1 < batchHydrate.length && !isCancelled()) {
+            await sleepRecipe(randomInt(modalDelayMin, modalDelayMax));
+          }
+        }
+      }
+
+      if (colIdx + 1 < collections.length && !isCancelled()) {
+        await sleepRecipe(randomInt(2600, 4800));
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const curState = await getRecipeSyncState(pluginId);
+    const nextRunAt =
+      curState.autoIntervalMinutes >= 60
+        ? new Date(computeJitteredNextRunMs(Date.now(), curState.autoIntervalMinutes)).toISOString()
+        : null;
+
+    const cancelled = isCancelled();
+    const doneMsg = cancelled
+      ? `Stopped · +${totalAdded} new`
+      : totalAdded > 0
+      ? `Done: +${totalAdded} new${totalHydrated > 0 ? ` · ${totalHydrated} details read` : ""}`
+      : totalScanned > 0
+      ? `Up to date · ${totalScanned} checked`
+      : `0 notes scanned — check login on ${envelope.name}`;
+
+    await saveRecipeSyncState(pluginId, {
+      running: false,
+      phase: cancelled ? "stopped" : "done",
+      message: doneMsg,
+      scanned: totalScanned,
+      added: totalAdded,
+      updated: totalUpdated,
+      hydrated: totalHydrated,
+      error: !cancelled && totalScanned === 0 ? doneMsg : "",
+      finishedAt: nowIso,
+      lastSyncAt: cancelled ? curState.lastSyncAt : nowIso,
+      cooldownUntil: null,
+      nextRunAt,
+    });
+
+    extLog("info", `recipe sync finished (${pluginId})`, {
+      reason,
+      totalScanned,
+      totalAdded,
+      totalUpdated,
+      totalHydrated,
+      cancelled,
+    });
+    await flushExtensionLogs();
+    return { ok: true, added: totalAdded, updated: totalUpdated, scanned: totalScanned, hydrated: totalHydrated };
+  } catch (err) {
+    const msg = String(err?.message || "Sync failed");
+    const cancelled = isCancelled() || msg === "Cancelled";
+    const isRiskBlocked = msg.startsWith("RISK_BLOCKED:");
+    const cooldownUntil = isRiskBlocked
+      ? new Date(Date.now() + 60 * 60 * 1000).toISOString()
+      : null;
+    const userError = cancelled
+      ? ""
+      : isRiskBlocked
+      ? `Paused for 60m — site requested verification (${msg.replace("RISK_BLOCKED:", "")}).`
+      : msg;
+
+    await saveRecipeSyncState(pluginId, {
+      running: false,
+      phase: cancelled ? "stopped" : isRiskBlocked ? "cooldown" : "error",
+      message: cancelled ? `Stopped (+${totalAdded} saved)` : "",
+      scanned: totalScanned,
+      added: totalAdded,
+      updated: totalUpdated,
+      hydrated: totalHydrated,
+      error: userError,
+      finishedAt: new Date().toISOString(),
+      ...(cooldownUntil ? { cooldownUntil } : {}),
+    });
+
+    extLog(cancelled ? "info" : "error", `recipe sync error (${pluginId})`, { error: msg, totalAdded, totalScanned });
+    await flushExtensionLogs();
+    return { ok: false, error: userError || "Cancelled", riskBlocked: isRiskBlocked };
+  } finally {
+    if (managedTabId !== null) managedBackgroundTabIds.delete(managedTabId);
+    if (managedWindowId !== null) {
+      chrome.windows.remove(managedWindowId).catch(() => {});
+    } else if (managedTabId !== null) {
+      chrome.tabs.remove(managedTabId).catch(() => {});
+    }
+    activeRecipeSyncIds.delete(pluginId);
+    recipeSyncCancelledIds.delete(pluginId);
+  }
+}

@@ -55,6 +55,17 @@
             </span>
             <span id="navXBadge" class="nav-badge mono">Ready</span>
           </button>
+          <button class="nav-item" data-tab="plugins">
+            <span class="nav-left">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                  <path d="M6.2 2.5v2.2M9.8 2.5v2.2M4.3 4.7h7.4v3.2a3.7 3.7 0 0 1-7.4 0V4.7ZM8 11.6v2.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <span>Site Plugins</span>
+            </span>
+            <span id="navPluginsBadge" class="nav-badge mono">0</span>
+          </button>
           <button class="nav-item" data-tab="captures">
             <span class="nav-left">
               <span class="nav-icon" aria-hidden="true">
@@ -218,6 +229,20 @@
         </div>
       </section>
 
+      <!-- TAB 2B: SITE PLUGINS (Declarative Capture Recipes from Sottle) -->
+      <section id="tab-plugins" class="tab-panel single-col hidden">
+        <div class="panel-inner">
+          <div class="panel-head">
+            <h1 class="page-title">Site Capture Plugins</h1>
+            <button id="refreshRecipesBtn" class="btn compact">Refresh from Sottle</button>
+          </div>
+          <div class="info-strip">
+            Install community or official Capture Plugins in <strong>Sottle → Settings → Plugins → Marketplace</strong>. Each plugin ships a pure JSON recipe (zero remote code) executed safely by Sottle Capture's built-in anti-risk engine.
+          </div>
+          <div id="recipePluginsList" class="recipes-list"></div>
+        </div>
+      </section>
+
       <!-- TAB 3: CAPTURES -->
       <section id="tab-captures" class="tab-panel single-col hidden">
         <div class="panel-inner">
@@ -227,6 +252,7 @@
               <div class="segmented" id="capturesSourceSwitch">
                 <button class="seg-btn active" data-cap-source="bookmark">Bookmarks</button>
                 <button class="seg-btn" data-cap-source="arxiv">arXiv Papers</button>
+                <button class="seg-btn" data-cap-source="rednote">RedNote</button>
               </div>
               <button id="refreshCapturesBtn" class="btn compact">Refresh</button>
             </div>

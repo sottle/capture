@@ -631,6 +631,20 @@ body {
   line-height: 1.5;
 }
 
+/* Site Capture Plugins */
+.recipes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recipe-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 /* Captures List */
 .captures-list {
   display: flex;

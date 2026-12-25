@@ -50,6 +50,7 @@ const el = {
   railAgentText: document.getElementById("railAgentText"),
   navBookmarksBadge: document.getElementById("navBookmarksBadge"),
   navXBadge: document.getElementById("navXBadge"),
+  navPluginsBadge: document.getElementById("navPluginsBadge"),
   navCapturesBadge: document.getElementById("navCapturesBadge"),
   dashUpdateBanner: document.getElementById("dashUpdateBanner"),
   dashUpdateText: document.getElementById("dashUpdateText"),
@@ -88,6 +89,10 @@ const el = {
   xFlushQueueBtn: document.getElementById("xFlushQueueBtn"),
   xStatusToast: document.getElementById("xStatusToast"),
 
+  // Site Plugins
+  refreshRecipesBtn: document.getElementById("refreshRecipesBtn"),
+  recipePluginsList: document.getElementById("recipePluginsList"),
+
   // Captures
   refreshCapturesBtn: document.getElementById("refreshCapturesBtn"),
   capturesList: document.getElementById("capturesList"),
@@ -107,7 +112,7 @@ const el = {
 // MARK: - Navigation
 
 function switchTab(tab) {
-  const valid = ["bookmarks", "xsync", "captures", "settings"];
+  const valid = ["bookmarks", "xsync", "plugins", "captures", "settings"];
   activeTabName = valid.includes(tab) ? tab : "bookmarks";
   for (const btn of document.querySelectorAll(".nav-item")) {
     btn.classList.toggle("active", btn.dataset.tab === activeTabName);
@@ -122,6 +127,8 @@ function switchTab(tab) {
     loadRecentCaptures();
   } else if (activeTabName === "xsync") {
     refreshXSyncPanel();
+  } else if (activeTabName === "plugins") {
+    refreshSitePluginsPanel({ syncBridge: true });
   }
 }
 
@@ -222,10 +229,14 @@ async function refreshBridgeHealth({ force = false } = {}) {
     const bmCount = counts.bookmark || 0;
     const arxivCount = counts.arxiv || 0;
     const xCount = counts.x || 0;
-    const totalCaptures = bmCount + arxivCount;
+    const rednoteCount = counts.rednote || 0;
+    const totalCaptures = bmCount + arxivCount + rednoteCount;
     el.navCapturesBadge.textContent = String(totalCaptures);
+    if (typeof caps.captureRecipesCount === "number") {
+      el.navPluginsBadge.textContent = String(caps.captureRecipesCount);
+    }
 
-    const nextCountsKey = `${bmCount}:${arxivCount}:${xCount}`;
+    const nextCountsKey = `${bmCount}:${arxivCount}:${xCount}:${rednoteCount}:${caps.captureRecipesCount ?? 0}`;
     const countsChanged = Boolean(lastHealthCountsKey) && lastHealthCountsKey !== nextCountsKey;
     lastHealthCountsKey = nextCountsKey;
 
@@ -984,7 +995,13 @@ async function loadRecentCaptures({ silent = false } = {}) {
       });
 
     if (items.length === 0) {
-      el.capturesList.innerHTML = `<div class="empty-state">No ${activeCapturesSource === "bookmark" ? "bookmarks" : "papers"} saved yet.</div>`;
+      const label =
+        activeCapturesSource === "bookmark"
+          ? "bookmarks"
+          : activeCapturesSource === "arxiv"
+            ? "papers"
+            : "RedNote notes";
+      el.capturesList.innerHTML = `<div class="empty-state">No ${label} saved yet.</div>`;
       return;
     }
 
@@ -1143,6 +1160,205 @@ el.xFlushQueueBtn.addEventListener("click", () => {
   });
 });
 
+// MARK: - Tab 2B: Site Capture Plugins (Declarative Recipes)
+
+function renderRecipePlugins(recipes) {
+  el.navPluginsBadge.textContent = String((recipes || []).length);
+  el.recipePluginsList.innerHTML = "";
+
+  if (!recipes || recipes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = bridgeConnected
+      ? "No Capture Plugins enabled yet. Install one (e.g. RedNote) in Sottle → Settings → Plugins → Marketplace, then click Refresh."
+      : "Connect Sottle in Settings to load installed Site Capture Plugins.";
+    el.recipePluginsList.appendChild(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const env of recipes) {
+    const st = env.syncState || {};
+    const running = Boolean(st.running);
+    const hasPerm = Boolean(env.hasPermission);
+    const origins =
+      Array.isArray(env.matchPatterns) && env.matchPatterns.length > 0
+        ? env.matchPatterns
+        : (env.domains || []).map((d) => `https://${d}/*`);
+    const cooldownMs = st.cooldownUntil ? Math.max(0, Date.parse(st.cooldownUntil) - Date.now()) : 0;
+
+    const card = document.createElement("div");
+    card.className = "card";
+
+    // Header Row
+    const headRow = document.createElement("div");
+    headRow.className = "card-row between";
+
+    const titleWrap = document.createElement("div");
+    const titleLine = document.createElement("div");
+    titleLine.className = "recipe-title-row";
+    const nameEl = document.createElement("span");
+    nameEl.className = "card-title";
+    nameEl.style.marginBottom = "0";
+    nameEl.textContent = env.name || env.pluginId;
+    const verBadge = document.createElement("span");
+    verBadge.className = "badge mono";
+    verBadge.textContent = `v${env.version || "1.0.0"}`;
+    const srcBadge = document.createElement("span");
+    srcBadge.className = "badge mono";
+    srcBadge.textContent = env.shortBadge || (env.sourceType || "").toUpperCase();
+    titleLine.append(nameEl, verBadge, srcBadge);
+
+    const subEl = document.createElement("div");
+    subEl.className = "muted mono";
+    subEl.style.fontSize = "11px";
+    subEl.style.marginTop = "3px";
+    const domainStr = (env.domains || []).join(", ");
+    subEl.textContent = `${domainStr}${env.author ? ` · by ${env.author}` : ""}`;
+    titleWrap.append(titleLine, subEl);
+
+    const statusBadge = document.createElement("span");
+    if (running) {
+      statusBadge.className = "badge warn";
+      statusBadge.textContent = "Syncing";
+    } else if (!hasPerm) {
+      statusBadge.className = "badge warn";
+      statusBadge.textContent = "Permission Needed";
+    } else if (cooldownMs > 0) {
+      statusBadge.className = "badge warn";
+      statusBadge.textContent = `Cooldown ~${Math.max(1, Math.ceil(cooldownMs / 60000))}m`;
+    } else if (st.lastSyncAt) {
+      statusBadge.className = "badge ok";
+      statusBadge.textContent = `Synced ${relativeTimeShort(st.lastSyncAt)}`;
+    } else {
+      statusBadge.className = "badge ok";
+      statusBadge.textContent = "Ready";
+    }
+
+    headRow.append(titleWrap, statusBadge);
+    card.appendChild(headRow);
+
+    if (env.description) {
+      const descEl = document.createElement("div");
+      descEl.className = "muted";
+      descEl.style.fontSize = "12px";
+      descEl.textContent = env.description;
+      card.appendChild(descEl);
+    }
+
+    // Actions Row
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "card-row between";
+
+    const btnGroup = document.createElement("div");
+    btnGroup.className = "btn-group";
+
+    if (!hasPerm) {
+      const grantBtn = document.createElement("button");
+      grantBtn.className = "btn primary compact";
+      grantBtn.textContent = `Grant Access (${(env.domains || [])[0] || "Site"})`;
+      grantBtn.addEventListener("click", () => {
+        chrome.permissions.request({ origins }, (granted) => {
+          if (granted) {
+            chrome.runtime.sendMessage({ type: "SOTTLE_SYNC_RECIPES" }, () => {
+              refreshSitePluginsPanel({ syncBridge: false });
+            });
+          }
+        });
+      });
+      btnGroup.appendChild(grantBtn);
+    } else {
+      const syncBtn = document.createElement("button");
+      syncBtn.className = "btn primary compact";
+      syncBtn.disabled = running || !bridgeConnected || cooldownMs > 0;
+      syncBtn.textContent = running ? "Syncing…" : "Sync Now";
+      syncBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "SOTTLE_START_RECIPE_SYNC", pluginId: env.pluginId }, () => {
+          refreshSitePluginsPanel({ syncBridge: false });
+        });
+      });
+      btnGroup.appendChild(syncBtn);
+
+      if (running) {
+        const stopBtn = document.createElement("button");
+        stopBtn.className = "btn compact";
+        stopBtn.textContent = "Stop";
+        stopBtn.addEventListener("click", () => {
+          chrome.runtime.sendMessage({ type: "SOTTLE_STOP_RECIPE_SYNC", pluginId: env.pluginId });
+        });
+        btnGroup.appendChild(stopBtn);
+      }
+    }
+
+    // Conservative Auto-Sync Schedule Selector
+    const schedWrap = document.createElement("div");
+    schedWrap.className = "btn-group";
+    const schedLabel = document.createElement("span");
+    schedLabel.className = "muted";
+    schedLabel.style.fontSize = "11.5px";
+    schedLabel.textContent = "Auto:";
+    const schedSelect = document.createElement("select");
+    schedSelect.disabled = !hasPerm;
+    for (const [val, text] of [
+      ["0", "Off (Manual / Live)"],
+      ["360", "Every 6 hours"],
+      ["720", "Every 12 hours"],
+      ["1440", "Daily"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      schedSelect.appendChild(opt);
+    }
+    schedSelect.value = String(st.autoIntervalMinutes || 0);
+    schedSelect.addEventListener("change", () => {
+      const mins = parseInt(schedSelect.value, 10) || 0;
+      chrome.runtime.sendMessage(
+        { type: "SOTTLE_UPDATE_RECIPE_SCHEDULE", pluginId: env.pluginId, minutes: mins },
+        () => refreshSitePluginsPanel({ syncBridge: false })
+      );
+    });
+    schedWrap.append(schedLabel, schedSelect);
+
+    actionsRow.append(btnGroup, schedWrap);
+    card.appendChild(actionsRow);
+
+    // Live Progress / Error Strip
+    if (running || st.error || st.message) {
+      const strip = document.createElement("div");
+      strip.className = "info-strip mono";
+      if (st.error) {
+        strip.style.borderColor = "var(--amber-border)";
+        strip.style.color = "var(--amber)";
+        strip.textContent = st.error;
+      } else {
+        strip.textContent = st.message;
+      }
+      card.appendChild(strip);
+    }
+
+    fragment.appendChild(card);
+  }
+  el.recipePluginsList.appendChild(fragment);
+}
+
+async function refreshSitePluginsPanel({ syncBridge = false } = {}) {
+  if (syncBridge && bridgeConnected) {
+    await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: "SOTTLE_SYNC_RECIPES" }, () => resolve());
+    });
+  }
+  chrome.runtime.sendMessage({ type: "SOTTLE_GET_RECIPE_STATES" }, (res) => {
+    if (res?.ok) {
+      renderRecipePlugins(res.recipes || []);
+    }
+  });
+}
+
+el.refreshRecipesBtn?.addEventListener("click", () => {
+  refreshSitePluginsPanel({ syncBridge: true });
+});
+
 // Captures controls
 for (const btn of document.querySelectorAll("#capturesSourceSwitch .seg-btn")) {
   btn.addEventListener("click", () => {
@@ -1208,6 +1424,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.catchUpState || changes.pendingQueue || changes.pendingWebClips || changes.lastCatchUpAt) {
     refreshXSyncPanel();
   }
+  if (changes.recipeSyncStates || changes.installedCaptureRecipes) {
+    refreshSitePluginsPanel({ syncBridge: false });
+  }
 });
 
 // Bootstrap
@@ -1238,6 +1457,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   switchTab(hashTab || "bookmarks");
 
   await refreshBridgeHealth({ force: true });
-  await Promise.all([initBookmarksTab(), refreshXSyncPanel()]);
+  await Promise.all([
+    initBookmarksTab(),
+    refreshXSyncPanel(),
+    refreshSitePluginsPanel({ syncBridge: bridgeConnected }),
+  ]);
   startHealthPolling();
 })();
