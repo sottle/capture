@@ -272,10 +272,12 @@ async function flushWebClips() {
 
 // MARK: - Managed Tab Navigation Helper
 
-function waitForTabComplete(tabId, timeoutMs = 20000) {
+function waitForTabComplete(tabId, timeoutMs = 20000, { triggerNavigate = null, minSettleMs = 0 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let activeTabId = tabId;
+    let sawLoading = false;
+    const startedAt = Date.now();
 
     const done = (ok, reason = "") => {
       if (settled) return;
@@ -286,14 +288,18 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
         chrome.tabs.onReplaced.removeListener(onReplaced);
       }
       clearTimeout(timer);
-      clearTimeout(pollTimer);
+      clearInterval(pollInterval);
       resolve({ ok, tabId: activeTabId, reason });
     };
 
     const onUpdated = (updatedTabId, info) => {
       if (updatedTabId !== activeTabId) return;
-      if (info.status === "complete") {
-        done(true, "updated_complete");
+      if (info.status === "loading") {
+        sawLoading = true;
+      } else if (info.status === "complete") {
+        if (sawLoading || Date.now() - startedAt >= minSettleMs) {
+          done(true, "updated_complete");
+        }
       }
     };
 
@@ -316,17 +322,52 @@ function waitForTabComplete(tabId, timeoutMs = 20000) {
     }
 
     const timer = setTimeout(() => done(false, "timeout"), timeoutMs);
-    const pollTimer = setTimeout(async () => {
+    const pollInterval = setInterval(async () => {
       if (settled) return;
+      const elapsed = Date.now() - startedAt;
       try {
         const tab = await chrome.tabs.get(activeTabId);
-        if (tab?.status === "complete" && tab?.url && tab.url !== "about:blank") {
+        if (!tab || !tab.url || tab.url === "about:blank") return;
+        if (tab.status === "loading") {
+          sawLoading = true;
+        }
+        if (tab.status === "complete" && (sawLoading || elapsed >= Math.max(1200, minSettleMs))) {
           done(true, "polled_complete");
+          return;
+        }
+        // Some SPAs (e.g. X /i/history/likes) keep persistent streaming connections that leave Chrome
+        // tab.status === "loading" even after the DOM is interactive/complete.
+        if (elapsed >= 4500) {
+          try {
+            const res = await chrome.scripting.executeScript({
+              target: { tabId: activeTabId },
+              func: () => document.readyState,
+            });
+            const rs = res?.[0]?.result;
+            if (rs === "complete" || rs === "interactive") {
+              done(true, `readyState_${rs}`);
+            }
+          } catch {
+            // Still navigating / cross-origin transitional state
+          }
         }
       } catch {
         done(false, "tab_missing");
       }
-    }, 1400);
+    }, 750);
+
+    if (typeof triggerNavigate === "function") {
+      Promise.resolve()
+        .then(() => triggerNavigate())
+        .catch(() => done(false, "navigate_failed"));
+    }
+  });
+}
+
+function navigateTabAndWait(tabId, url, timeoutMs = 20000) {
+  return waitForTabComplete(tabId, timeoutMs, {
+    minSettleMs: 600,
+    triggerNavigate: () => chrome.tabs.update(tabId, { url }),
   });
 }
 
@@ -694,10 +735,39 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
     let remainingHydrationBudget = maxHydrations;
 
     const navigateAndWaitForCards = async (targetUrl, col) => {
-      if (targetUrl) {
-        await chrome.tabs.update(managedTabId, { url: targetUrl });
-        const navLoad = await waitForTabComplete(managedTabId, 20000);
-        if (!navLoad.ok) throw new Error(`Timed out loading ${col.label}.`);
+      let switchedInPage = false;
+
+      // Prefer natural in-page SPA tab click if the target collection's tab is already visible on the current page
+      if (targetUrl && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
+        try {
+          await ensureRecipeContentScriptOnTab(managedTabId);
+          const clickRes = await chrome.tabs.sendMessage(managedTabId, {
+            type: "SOTTLE_RECIPE_CLICK_TAB",
+            envelope,
+            collection: col,
+          });
+          if (clickRes?.clicked) {
+            await sleepRecipe(randomInt(1400, 2400));
+            const verify = await chrome.tabs.sendMessage(managedTabId, {
+              type: "SOTTLE_RECIPE_PING",
+              envelope,
+              collection: col,
+            });
+            if (verify?.activeCollection === col.id) {
+              switchedInPage = true;
+              extLog("info", `recipe switched collection in-page (${pluginId}/${col.id})`, {
+                href: verify?.href || null,
+              });
+            }
+          }
+        } catch {
+          // Fall back to direct URL navigation below
+        }
+      }
+
+      if (targetUrl && !switchedInPage) {
+        const navLoad = await navigateTabAndWait(managedTabId, targetUrl, 20000);
+        if (!navLoad.ok) throw new Error(`Timed out loading ${col.label} (${navLoad.reason || "timeout"}).`);
         managedTabId = navLoad.tabId;
         managedBackgroundTabIds.add(managedTabId);
         await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
@@ -706,7 +776,7 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
       }
 
       // If redirected to a shared history page with tabs, click matching tab when needed
-      if (Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
+      if (!switchedInPage && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
         const prePing = await chrome.tabs.sendMessage(managedTabId, {
           type: "SOTTLE_RECIPE_PING",
           envelope,
@@ -919,8 +989,7 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
           phase: "hydrating",
           message: `Reading full post ${i + 1}/${batch.length}…`,
         });
-        await chrome.tabs.update(managedTabId, { url: rec._meta.url });
-        const navLoad = await waitForTabComplete(managedTabId, 18000);
+        const navLoad = await navigateTabAndWait(managedTabId, rec._meta.url, 18000);
         if (navLoad.ok) {
           managedTabId = navLoad.tabId;
           managedBackgroundTabIds.add(managedTabId);
