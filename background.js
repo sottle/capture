@@ -364,18 +364,18 @@ ensureAlarm();
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
   syncCatchUpAlarm();
-  injectIntoOpenXTabs();
   clearStaleCatchUpState();
   clearStaleRecipeSyncStates();
+  unregisterLegacyRecipeContentScripts();
   syncCaptureRecipesFromBridge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   syncCatchUpAlarm();
-  injectIntoOpenXTabs();
   clearStaleCatchUpState();
   clearStaleRecipeSyncStates();
+  unregisterLegacyRecipeContentScripts();
   flushQueue();
   syncCaptureRecipesFromBridge();
   setTimeout(() => {
@@ -2026,47 +2026,16 @@ async function hasHostPermissionForRecipe(envelope) {
   });
 }
 
-async function registerGrantedRecipeContentScripts(recipes) {
-  const grantedMatches = [];
-  for (const env of recipes || []) {
-    if (await hasHostPermissionForRecipe(env)) {
-      for (const pat of getRecipeMatchPatterns(env)) {
-        if (!grantedMatches.includes(pat)) grantedMatches.push(pat);
-      }
-    }
-  }
-
+async function unregisterLegacyRecipeContentScripts() {
+  // Never register persistent always-on content scripts on browsed pages;
+  // recipe-content.js is injected strictly on-demand inside managed sync windows.
   try {
     const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [RECIPE_SCRIPT_ID] });
     if (existing && existing.length > 0) {
       await chrome.scripting.unregisterContentScripts({ ids: [RECIPE_SCRIPT_ID] });
     }
-    if (grantedMatches.length > 0) {
-      await chrome.scripting.registerContentScripts([
-        {
-          id: RECIPE_SCRIPT_ID,
-          matches: grantedMatches,
-          js: ["recipe-content.js"],
-          runAt: "document_idle",
-          persistAcrossSessions: true,
-        },
-      ]);
-      // Also inject into already-open tabs matching granted patterns
-      try {
-        const openTabs = await chrome.tabs.query({ url: grantedMatches });
-        for (const tab of openTabs) {
-          if (tab.id) {
-            chrome.scripting
-              .executeScript({ target: { tabId: tab.id }, files: ["recipe-content.js"] })
-              .catch(() => {});
-          }
-        }
-      } catch {
-        // Ignore query issues
-      }
-    }
-  } catch (err) {
-    extLog("warn", "registerGrantedRecipeContentScripts failed", { error: err?.message });
+  } catch {
+    // Ignore if none registered
   }
 }
 
@@ -2091,7 +2060,7 @@ async function syncCaptureRecipesFromBridge({ force = false } = {}) {
       installedCaptureRecipes: recipes,
       lastRecipesFetchAt: Date.now(),
     });
-    await registerGrantedRecipeContentScripts(recipes);
+    await unregisterLegacyRecipeContentScripts();
     return { ok: true, recipes };
   } catch (err) {
     return { ok: false, reason: err?.message || "offline", recipes: state.installedCaptureRecipes || [] };

@@ -18,11 +18,6 @@
 
   const HOSTNAME = (location.hostname || "").toLowerCase();
   let activeEnvelope = null; // { pluginId, name, sourceType, domains, matchPatterns, recipe }
-  let isManagedBackgroundTab = false;
-  let passiveScrollTimer = null;
-  let lastHydratedDetailId = "";
-  let modalObserver = null;
-  let modalSettleTimer = null;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,23 +76,6 @@
     } catch {
       return null;
     }
-  }
-
-  function checkManagedTabFlag() {
-    return new Promise((resolve) => {
-      try {
-        chrome.runtime.sendMessage({ type: "SOTTLE_IS_MANAGED_TAB" }, (res) => {
-          if (chrome.runtime.lastError) {
-            resolve(false);
-            return;
-          }
-          isManagedBackgroundTab = Boolean(res?.managed);
-          resolve(isManagedBackgroundTab);
-        });
-      } catch {
-        resolve(false);
-      }
-    });
   }
 
   // MARK: - Risk Signal & Login Detector (Hard Circuit Breaker)
@@ -547,133 +525,7 @@
     return { ok: Boolean(extracted), item: extracted, risk: detectRiskSignals(recipe) };
   }
 
-  // MARK: - Mode 1 & Mode 2: Live Interactive Click Capture + Passive Browse & Detail Upgrade
-
-  function sendItemsToBackground(envelope, items, { skipIfExisting = false, upgradeOnlyIfExisting = false } = {}) {
-    if (!envelope || !items || items.length === 0) return;
-    try {
-      chrome.runtime.sendMessage({
-        type: "SOTTLE_RECIPE_CAPTURE_ITEMS",
-        pluginId: envelope.pluginId,
-        sourceType: envelope.sourceType,
-        items,
-        skipIfExisting,
-        upgradeOnlyIfExisting,
-      });
-    } catch {
-      // Ignore if extension reloaded
-    }
-  }
-
-  function setupLiveAndPassiveHooks() {
-    if (!activeEnvelope || isManagedBackgroundTab) return;
-    const recipe = activeEnvelope.recipe || {};
-    const live = recipe.liveActions || {};
-
-    // Mode 1: Live Like / Collect click capture
-    document.addEventListener(
-      "click",
-      (ev) => {
-        if (!activeEnvelope || isManagedBackgroundTab) return;
-        const target = ev.target;
-        if (!(target instanceof Element)) return;
-
-        const likeBtn = live.likeTriggerSelector ? target.closest(live.likeTriggerSelector) : null;
-        const collectBtn = live.collectTriggerSelector ? target.closest(live.collectTriggerSelector) : null;
-        if (!likeBtn && !collectBtn) return;
-
-        const btn = collectBtn || likeBtn;
-        const isCollect = Boolean(collectBtn);
-        const colOverride = isCollect
-          ? { id: "bookmark", label: "Bookmark" }
-          : { id: "like", label: "Like" };
-
-        // Wait briefly for the site's Vue/React state to toggle active class
-        setTimeout(() => {
-          if (!activeEnvelope) return;
-          const risk = detectRiskSignals(activeEnvelope.recipe);
-          if (risk.blocked || risk.isLogin) return;
-
-          const activeCls = isCollect ? live.collectActiveClass : live.activeClass;
-          if (activeCls && btn.classList && !btn.classList.contains(activeCls)) {
-            // Looks like an unlike/uncollect; skip unless no class check applies
-            const hasAnyActive =
-              btn.classList.contains("active") ||
-              btn.classList.contains("like-active") ||
-              btn.classList.contains("collected") ||
-              btn.getAttribute("aria-pressed") === "true";
-            if (!hasAnyActive) return;
-          }
-
-          // Prefer detail modal if open; otherwise extract parent card
-          const detailItem = extractDetailItem(activeEnvelope, colOverride, null);
-          if (detailItem) {
-            sendItemsToBackground(activeEnvelope, [detailItem], { skipIfExisting: false });
-            return;
-          }
-          const cardSel = activeEnvelope.recipe?.card?.selector;
-          const cardEl = cardSel ? btn.closest(cardSel) : null;
-          if (cardEl) {
-            const cardItem = extractCardItem(cardEl, activeEnvelope, colOverride);
-            if (cardItem) {
-              sendItemsToBackground(activeEnvelope, [cardItem], { skipIfExisting: false });
-            }
-          }
-        }, 550);
-      },
-      true
-    );
-
-    // Mode 2a: Passive browse sync when user naturally visits their own Favorites / Likes tab
-    window.addEventListener(
-      "scroll",
-      () => {
-        if (!activeEnvelope || isManagedBackgroundTab) return;
-        clearTimeout(passiveScrollTimer);
-        passiveScrollTimer = setTimeout(() => {
-          if (!activeEnvelope || isManagedBackgroundTab) return;
-          const activeCol = detectActiveCollection(activeEnvelope.recipe);
-          if (!activeCol) return;
-          const risk = detectRiskSignals(activeEnvelope.recipe);
-          if (risk.blocked || risk.isLogin) return;
-          const cards = scanVisibleCards(activeEnvelope, activeCol);
-          if (cards.length > 0) {
-            sendItemsToBackground(activeEnvelope, cards, { skipIfExisting: true });
-          }
-        }, 1200);
-      },
-      { passive: true }
-    );
-
-    // Mode 2b: Automatic lossless detail upgrade whenever user opens a note modal for an already-saved note
-    if (recipe.detail?.containerSelector) {
-      modalObserver = new MutationObserver(() => {
-        if (!activeEnvelope || isManagedBackgroundTab) return;
-        clearTimeout(modalSettleTimer);
-        modalSettleTimer = setTimeout(() => {
-          if (!activeEnvelope || isManagedBackgroundTab) return;
-          const risk = detectRiskSignals(activeEnvelope.recipe);
-          if (risk.blocked || risk.isLogin) return;
-          const detailItem = extractDetailItem(activeEnvelope, null, null);
-          if (detailItem && detailItem.sourceId !== lastHydratedDetailId) {
-            lastHydratedDetailId = detailItem.sourceId;
-            // Only silently upgrade notes that already exist in Sottle (or if currently on fav/liked page)
-            const onCollectionPage = Boolean(detectActiveCollection(activeEnvelope.recipe));
-            sendItemsToBackground(activeEnvelope, [detailItem], {
-              skipIfExisting: false,
-              upgradeOnlyIfExisting: !onCollectionPage,
-            });
-          }
-        }, 1400);
-      });
-      modalObserver.observe(document.body || document.documentElement, {
-        childList: true,
-        subtree: true,
-      });
-    }
-  }
-
-  // MARK: - Background Catch-Up RPC Handlers (Mode 3)
+  // MARK: - On-Demand Catch-Up RPC Handlers (Zero Always-On Page Listeners)
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg.type !== "string" || !msg.type.startsWith("SOTTLE_RECIPE_")) {
@@ -761,11 +613,6 @@
     return true;
   });
 
-  // Bootstrap
-  (async () => {
-    await Promise.all([loadActiveRecipe(), checkManagedTabFlag()]);
-    if (activeEnvelope && !isManagedBackgroundTab) {
-      setupLiveAndPassiveHooks();
-    }
-  })();
+  // Preload active recipe metadata if already cached (no DOM listeners attached)
+  loadActiveRecipe();
 })();

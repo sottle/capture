@@ -1300,7 +1300,7 @@ function renderRecipePlugins(recipes) {
     const schedSelect = document.createElement("select");
     schedSelect.disabled = !hasPerm;
     for (const [val, text] of [
-      ["0", "Off (Manual / Live)"],
+      ["0", "Off (Manual only)"],
       ["360", "Every 6 hours"],
       ["720", "Every 12 hours"],
       ["1440", "Daily"],

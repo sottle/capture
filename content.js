@@ -34,66 +34,8 @@
   window.__sottleXSyncLoaded = EXT_VERSION;
   window.__sottleXSyncAlive = isContextAlive;
 
-  let settings = {
-    autoCaptureEnabled: true,
-    autoSyncPagesEnabled: true,
-    showPageToast: true,
-  };
-
-  function safeSendMessage(payload, callback) {
-    if (!isContextAlive()) {
-      teardown();
-      if (callback) callback(null);
-      return;
-    }
-    try {
-      chrome.runtime.sendMessage(payload, (res) => {
-        if (!isContextAlive() || chrome.runtime.lastError) {
-          if (callback) callback(null);
-          return;
-        }
-        if (callback) callback(res);
-      });
-    } catch {
-      teardown();
-      if (callback) callback(null);
-    }
-  }
-
-  function loadSettings() {
-    if (!isContextAlive()) return;
-    try {
-      chrome.storage.local.get(
-        { autoCaptureEnabled: true, autoSyncPagesEnabled: true, showPageToast: true },
-        (res) => {
-          if (isContextAlive() && res) settings = res;
-        }
-      );
-    } catch {
-      // Context invalidated
-    }
-  }
-
-  loadSettings();
-
-  function onStorageChanged(changes, area) {
-    if (area !== "local") return;
-    if (changes.autoCaptureEnabled) settings.autoCaptureEnabled = changes.autoCaptureEnabled.newValue;
-    if (changes.autoSyncPagesEnabled) settings.autoSyncPagesEnabled = changes.autoSyncPagesEnabled.newValue;
-    if (changes.showPageToast) settings.showPageToast = changes.showPageToast.newValue;
-    if (changes.sottleToken && changes.sottleToken.newValue && detectPageCollection()) {
-      // Token was just pasted/updated -> immediately retry passive sync on /bookmarks or /likes
-      syncedPassiveKeys.clear();
-      authWarningShownOnKey = "";
-      triggerPassiveScanNow();
-    }
-  }
-
-  try {
-    chrome.storage.onChanged.addListener(onStorageChanged);
-  } catch {
-    // Ignore
-  }
+  // On-demand RPC worker injected strictly into managed sync tabs during explicit or scheduled catch-up.
+  // Zero persistent DOM listeners, click hooks, scroll hooks, or MutationObservers on browsed pages.
 
   const TWEET_CARD_SELECTOR = 'article[data-testid="tweet"], [role="article"][data-href*="/status/"]';
 
@@ -1111,71 +1053,6 @@
     }, 2200);
   }
 
-  // 1. REAL-TIME AUTO-CAPTURE: fires immediately when clicking Like (♥) or Bookmark anywhere on x.com
-  function onDocumentClick(event) {
-    if (!isContextAlive()) return;
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-
-    // Switching tabs inside /i/history (Bookmarks <-> Likes) keeps URL at /i/history
-    if (isHistoryPage() && target.closest('[role="tab"], button, a')) {
-      setTimeout(() => handleRouteChange(), 250);
-      setTimeout(() => handleRouteChange(), 800);
-    }
-
-    if (!settings.autoCaptureEnabled) return;
-
-    const likeBtn =
-      target.closest('[data-testid="like"]') ||
-      target.closest('button[aria-label*="Like"], button[aria-label*="喜欢"]');
-    const bookmarkBtn =
-      target.closest('[data-testid="bookmark"]') ||
-      target.closest('button[aria-label*="Bookmark"], button[aria-label*="书签"]');
-    if (!likeBtn && !bookmarkBtn) return;
-
-    const article = closestTweetCard(likeBtn || bookmarkBtn);
-    const collection = bookmarkBtn ? "bookmark" : "like";
-    const tweet = article ? parseArticle(article, collection) : parseCurrentArticlePage(collection);
-    if (!tweet) return;
-
-    safeSendMessage(
-      { type: "SOTTLE_ENQUEUE_TWEETS", tweets: [tweet], skipIfExisting: false },
-      (res) => {
-        if (!res) return;
-        if (res.status === "synced") {
-          syncedPassiveKeys.add(`${collection}:${tweet.id}`);
-          showPageToast(collection === "bookmark" ? "Sottle · Bookmark synced" : "Sottle · Like synced");
-        } else if (res.status === "queued") {
-          showPageToast(`Sottle offline · queued (${res.pending})`, true);
-        } else if (res.status === "no_token" || res.status === "auth_invalid") {
-          showPageToast("Sottle · paste pairing token in extension", true);
-        }
-      }
-    );
-  }
-  document.addEventListener("click", onDocumentClick, true);
-
-  // 2. PASSIVE INCREMENTAL CAPTURE on /likes and /bookmarks
-  // Tracked by `${collection}:${id}` and marked ONLY after confirmed sync/already_saved.
-  const syncedPassiveKeys = new Set();
-  const inFlightPassiveKeys = new Set();
-  let passiveScanSuppressed = false;
-  let managedTabCheckResolved = false;
-  let throttleTimer = null;
-  let scrollSettleTimer = null;
-  let routeRetryTimer = null;
-  let lastPageKey = `${window.location.pathname}|${detectPageCollection() || ""}`;
-  let authWarningShownOnKey = "";
-
-  // Ask background if this tab was opened for automated catch-up / article hydration
-  // (avoids polluting X URLs with custom query params like ?sottle_sync=...)
-  safeSendMessage({ type: "SOTTLE_IS_MANAGED_TAB" }, (res) => {
-    managedTabCheckResolved = true;
-    if (res?.managed) {
-      passiveScanSuppressed = true;
-    }
-  });
-
   function detectRateLimitOrError() {
     const pathname = window.location.pathname.toLowerCase();
     if (
@@ -1218,159 +1095,7 @@
     return { blocked: false, reason: "" };
   }
 
-  function currentPageKey() {
-    return `${window.location.pathname}|${detectPageCollection() || ""}`;
-  }
-
-  function runPassiveScan(callback) {
-    if (!isContextAlive()) {
-      teardown();
-      if (callback) callback({ ok: false, status: "dead" });
-      return;
-    }
-    if (!settings.autoSyncPagesEnabled || passiveScanSuppressed) {
-      if (callback) callback({ ok: true, status: "disabled", added: 0 });
-      return;
-    }
-    const col = detectPageCollection();
-    if (!col) {
-      if (callback) callback({ ok: true, status: "not_collection_page", added: 0 });
-      return;
-    }
-
-    const fresh = [];
-    const sentKeys = [];
-    for (const article of queryTweetCards()) {
-      const parsed = parseArticle(article, col);
-      if (!parsed) continue;
-      const key = `${col}:${parsed.id}`;
-      if (syncedPassiveKeys.has(key) || inFlightPassiveKeys.has(key)) continue;
-      inFlightPassiveKeys.add(key);
-      sentKeys.push(key);
-      fresh.push(parsed);
-    }
-
-    if (fresh.length === 0) {
-      if (callback) callback({ ok: true, status: "no_new_visible", added: 0 });
-      return;
-    }
-
-    safeSendMessage(
-      {
-        type: "SOTTLE_ENQUEUE_TWEETS",
-        tweets: fresh,
-        skipIfExisting: true,
-      },
-      (res) => {
-        for (const key of sentKeys) {
-          inFlightPassiveKeys.delete(key);
-        }
-
-        if (!res) {
-          if (callback) callback({ ok: false, status: "no_response" });
-          return;
-        }
-
-        if (res.status === "synced" || res.status === "already_saved") {
-          for (const key of sentKeys) syncedPassiveKeys.add(key);
-          if (res.status === "synced" && res.added > 0) {
-            const noun = col === "bookmark" ? "bookmark" : "like";
-            showPageToast(`Sottle · Synced +${res.added} ${noun}${res.added === 1 ? "" : "s"}`);
-          }
-        } else if (res.status === "queued") {
-          for (const key of sentKeys) syncedPassiveKeys.add(key);
-          const pageKey = currentPageKey();
-          if (authWarningShownOnKey !== pageKey) {
-            authWarningShownOnKey = pageKey;
-            showPageToast(`Sottle offline · queued (${res.pending})`, true);
-          }
-        } else if (res.status === "no_token" || res.status === "auth_invalid") {
-          // Keep keys unmarked so they sync immediately once connected
-          const pageKey = currentPageKey();
-          if (authWarningShownOnKey !== pageKey) {
-            authWarningShownOnKey = pageKey;
-            showPageToast("Sottle · connect pairing token in extension", true);
-          }
-        }
-
-        if (callback) callback({ ok: true, ...res });
-      }
-    );
-  }
-
-  // Max-wait throttle: never starved by X's continuous DOM chatter
-  function scheduleThrottledPassiveScan(delayMs = 900) {
-    if (!settings.autoSyncPagesEnabled || !detectPageCollection()) return;
-    if (throttleTimer) return;
-    throttleTimer = setTimeout(() => {
-      throttleTimer = null;
-      runPassiveScan();
-    }, delayMs);
-  }
-
-  function triggerPassiveScanNow() {
-    if (!settings.autoSyncPagesEnabled || !detectPageCollection()) return;
-    clearTimeout(throttleTimer);
-    throttleTimer = null;
-    runPassiveScan();
-    // Follow-up sweep after React hydrates remaining articles
-    clearTimeout(routeRetryTimer);
-    routeRetryTimer = setTimeout(() => runPassiveScan(), 1500);
-  }
-
-  function handleRouteChange() {
-    const key = currentPageKey();
-    if (key === lastPageKey) return;
-    lastPageKey = key;
-    authWarningShownOnKey = "";
-    if (detectPageCollection()) {
-      clearTimeout(routeRetryTimer);
-      routeRetryTimer = setTimeout(() => triggerPassiveScanNow(), 450);
-    }
-  }
-
-  function onScroll() {
-    if (!detectPageCollection()) return;
-    scheduleThrottledPassiveScan(1100);
-    clearTimeout(scrollSettleTimer);
-    scrollSettleTimer = setTimeout(() => runPassiveScan(), 450);
-  }
-
-  window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("popstate", handleRouteChange);
-  window.addEventListener("hashchange", handleRouteChange);
-
-  const routeInterval = setInterval(() => {
-    if (!isContextAlive()) {
-      teardown();
-      return;
-    }
-    handleRouteChange();
-  }, 500);
-
-  const observer = new MutationObserver(() => {
-    if (!isContextAlive()) {
-      teardown();
-      return;
-    }
-    handleRouteChange();
-    if (detectPageCollection()) {
-      scheduleThrottledPassiveScan(900);
-    }
-  });
-  observer.observe(document.documentElement, { childList: true, subtree: true });
-
-  // Initial sweeps if landed directly on /bookmarks or /likes
-  if (detectPageCollection()) {
-    setTimeout(() => {
-      if (managedTabCheckResolved && !passiveScanSuppressed) runPassiveScan();
-    }, 550);
-    setTimeout(() => {
-      if (!passiveScanSuppressed) runPassiveScan();
-    }, 1800);
-  }
-
-  // 3. Manual popup helpers & rescan trigger
+  // On-demand RPC helpers invoked by background.js during manual or scheduled catch-up
   function collectVisibleMap(targetMap) {
     const collection = detectPageCollection();
     for (const article of queryTweetCards()) {
@@ -1400,20 +1125,7 @@
       return true;
     }
 
-    if (msg.type === "SOTTLE_RESCAN_PAGE") {
-      const col = detectPageCollection();
-      if (col) {
-        for (const k of Array.from(syncedPassiveKeys)) {
-          if (k.startsWith(`${col}:`)) syncedPassiveKeys.delete(k);
-        }
-        authWarningShownOnKey = "";
-      }
-      runPassiveScan((res) => sendResponse(res || { ok: true, status: "done", added: 0 }));
-      return true;
-    }
-
     if (msg.type === "SOTTLE_COLLECT_VISIBLE") {
-      passiveScanSuppressed = true;
       const map = new Map();
       const col = msg.collection || detectPageCollection();
       for (const article of queryTweetCards()) {
@@ -1431,7 +1143,6 @@
     }
 
     if (msg.type === "SOTTLE_SCROLL_STEP") {
-      passiveScanSuppressed = true;
       const beforeY = window.scrollY;
       const beforeHeight = document.documentElement.scrollHeight;
       const delayMs = typeof msg.delayMs === "number" ? Math.max(800, Math.min(12000, msg.delayMs)) : 2600;
@@ -1741,18 +1452,7 @@
   }
 
   function teardown() {
-    observer.disconnect();
-    clearInterval(routeInterval);
-    clearTimeout(throttleTimer);
-    clearTimeout(scrollSettleTimer);
-    clearTimeout(routeRetryTimer);
-    clearTimeout(toastTimer);
-    document.removeEventListener("click", onDocumentClick, true);
-    window.removeEventListener("scroll", onScroll);
-    window.removeEventListener("popstate", handleRouteChange);
-    window.removeEventListener("hashchange", handleRouteChange);
     try {
-      chrome.storage.onChanged.removeListener(onStorageChanged);
       chrome.runtime.onMessage.removeListener(onRuntimeMessage);
     } catch {
       // Ignore if context already dead
