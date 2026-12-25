@@ -29,6 +29,27 @@ let capturesHasPending = false;
 let hasSyncedExistingBookmarks = false;
 const HEALTH_POLL_INTERVAL_MS = 5000;
 
+function sendMessageSafe(payload) {
+  return new Promise((resolve) => {
+    try {
+      if (!chrome?.runtime?.id) {
+        resolve(null);
+        return;
+      }
+      chrome.runtime.sendMessage(payload, (res) => {
+        // Always read lastError to prevent Chrome "Unchecked runtime.lastError" on dashboard.html
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+        resolve(res ?? null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 // Bookmarks state
 let folderNodes = []; // [{ id, parentId, name, path, depth, childFolderIds: [], directIds: [], allIds: [] }]
 let folderById = new Map();
@@ -235,7 +256,7 @@ async function refreshBridgeHealth({ force = false } = {}) {
     // Reconnected from offline -> flush queued clips, refresh buttons & existing markers
     if (!wasConnected) {
       renderImportBar();
-      chrome.runtime.sendMessage({ type: "SOTTLE_FLUSH_QUEUE" });
+      sendMessageSafe({ type: "SOTTLE_FLUSH_QUEUE" });
       if (allBookmarks.length > 0 && !hasSyncedExistingBookmarks) {
         refreshExistingBookmarksOnly();
       }
@@ -305,9 +326,17 @@ window.addEventListener("focus", () => {
 
 async function hasBookmarksPermission() {
   return new Promise((resolve) => {
-    chrome.permissions.contains({ permissions: ["bookmarks"] }, (granted) => {
-      resolve(Boolean(granted));
-    });
+    try {
+      chrome.permissions.contains({ permissions: ["bookmarks"] }, (granted) => {
+        if (chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        resolve(Boolean(granted));
+      });
+    } catch {
+      resolve(false);
+    }
   });
 }
 
@@ -990,6 +1019,7 @@ el.dashReloadExtBtn?.addEventListener("click", () => chrome.tabs.create({ url: "
 
 el.grantBookmarksPermBtn.addEventListener("click", () => {
   chrome.permissions.request({ permissions: ["bookmarks"] }, (granted) => {
+    if (chrome.runtime.lastError) return;
     if (granted) initBookmarksTab();
   });
 });
@@ -1126,11 +1156,11 @@ function renderRecipePlugins(recipes) {
       grantBtn.className = "btn primary compact";
       grantBtn.textContent = `Grant Access (${(env.domains || [])[0] || "Site"})`;
       grantBtn.addEventListener("click", () => {
-        chrome.permissions.request({ origins }, (granted) => {
+        chrome.permissions.request({ origins }, async (granted) => {
+          if (chrome.runtime.lastError) return;
           if (granted) {
-            chrome.runtime.sendMessage({ type: "SOTTLE_SYNC_RECIPES" }, () => {
-              refreshSitePluginsPanel({ syncBridge: false });
-            });
+            await sendMessageSafe({ type: "SOTTLE_SYNC_RECIPES" });
+            refreshSitePluginsPanel({ syncBridge: false });
           }
         });
       });
@@ -1140,10 +1170,9 @@ function renderRecipePlugins(recipes) {
       syncBtn.className = "btn primary compact";
       syncBtn.disabled = running || !bridgeConnected || cooldownMs > 0;
       syncBtn.textContent = running ? "Syncing…" : "Sync Now";
-      syncBtn.addEventListener("click", () => {
-        chrome.runtime.sendMessage({ type: "SOTTLE_START_RECIPE_SYNC", pluginId: env.pluginId }, () => {
-          refreshSitePluginsPanel({ syncBridge: false });
-        });
+      syncBtn.addEventListener("click", async () => {
+        await sendMessageSafe({ type: "SOTTLE_START_RECIPE_SYNC", pluginId: env.pluginId });
+        refreshSitePluginsPanel({ syncBridge: false });
       });
       btnGroup.appendChild(syncBtn);
 
@@ -1152,7 +1181,7 @@ function renderRecipePlugins(recipes) {
         stopBtn.className = "btn compact";
         stopBtn.textContent = "Stop";
         stopBtn.addEventListener("click", () => {
-          chrome.runtime.sendMessage({ type: "SOTTLE_STOP_RECIPE_SYNC", pluginId: env.pluginId });
+          sendMessageSafe({ type: "SOTTLE_STOP_RECIPE_SYNC", pluginId: env.pluginId });
         });
         btnGroup.appendChild(stopBtn);
       }
@@ -1179,12 +1208,10 @@ function renderRecipePlugins(recipes) {
       schedSelect.appendChild(opt);
     }
     schedSelect.value = String(st.autoIntervalMinutes || 0);
-    schedSelect.addEventListener("change", () => {
+    schedSelect.addEventListener("change", async () => {
       const mins = parseInt(schedSelect.value, 10) || 0;
-      chrome.runtime.sendMessage(
-        { type: "SOTTLE_UPDATE_RECIPE_SCHEDULE", pluginId: env.pluginId, minutes: mins },
-        () => refreshSitePluginsPanel({ syncBridge: false })
-      );
+      await sendMessageSafe({ type: "SOTTLE_UPDATE_RECIPE_SCHEDULE", pluginId: env.pluginId, minutes: mins });
+      refreshSitePluginsPanel({ syncBridge: false });
     });
     schedWrap.append(schedLabel, schedSelect);
 
@@ -1212,15 +1239,12 @@ function renderRecipePlugins(recipes) {
 
 async function refreshSitePluginsPanel({ syncBridge = false } = {}) {
   if (syncBridge && bridgeConnected) {
-    await new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "SOTTLE_SYNC_RECIPES" }, () => resolve());
-    });
+    await sendMessageSafe({ type: "SOTTLE_SYNC_RECIPES" });
   }
-  chrome.runtime.sendMessage({ type: "SOTTLE_GET_RECIPE_STATES" }, (res) => {
-    if (res?.ok) {
-      renderRecipePlugins(res.recipes || []);
-    }
-  });
+  const res = await sendMessageSafe({ type: "SOTTLE_GET_RECIPE_STATES" });
+  if (res?.ok) {
+    renderRecipePlugins(res.recipes || []);
+  }
 }
 
 el.refreshRecipesBtn?.addEventListener("click", () => {
@@ -1248,7 +1272,7 @@ el.settingsSaveTokenBtn.addEventListener("click", async () => {
     ? "Connected to Sottle on 127.0.0.1:43822 ✓"
     : "Unable to reach Sottle. Make sure Sottle.app is open and the token matches.";
   if (ok) {
-    chrome.runtime.sendMessage({ type: "SOTTLE_FLUSH_QUEUE" });
+    sendMessageSafe({ type: "SOTTLE_FLUSH_QUEUE" });
     if (await hasBookmarksPermission()) {
       scanBrowserBookmarks();
     }

@@ -745,20 +745,9 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
     let remainingHydrationBudget = maxHydrations;
 
     const openOrRecreateManagedTab = async (url) => {
-      // If the managed window is still alive, open a fresh tab in it; otherwise create a fresh unfocused popup window.
-      if (managedWindowId !== null) {
-        try {
-          await chrome.windows.get(managedWindowId);
-          const tab = await chrome.tabs.create({ url, active: true, windowId: managedWindowId });
-          if (tab?.id != null) {
-            managedTabId = tab.id;
-            managedBackgroundTabIds.add(managedTabId);
-            return await waitForTabComplete(managedTabId, 20000);
-          }
-        } catch {
-          managedWindowId = null;
-        }
-      }
+      // Popup windows only support a single tab, so always open a fresh unfocused popup window and clean up the old one.
+      const prevWinId = managedWindowId;
+      if (managedTabId !== null) managedBackgroundTabIds.delete(managedTabId);
       const win = await chrome.windows.create({
         url,
         type: "popup",
@@ -766,6 +755,9 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
         width: 1120,
         height: 860,
       });
+      if (prevWinId !== null && prevWinId !== win?.id) {
+        chrome.windows.remove(prevWinId).catch(() => {});
+      }
       managedWindowId = win?.id ?? null;
       managedTabId = win?.tabs?.[0]?.id ?? null;
       if (managedTabId === null) {
@@ -1213,7 +1205,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "SOTTLE_START_RECIPE_SYNC") {
     startRecipeCatchUp(msg.pluginId, { reason: "manual" });
     sendResponse({ ok: true, started: true });
-    return true;
+    return false;
   }
 
   if (msg.type === "SOTTLE_STOP_RECIPE_SYNC") {
@@ -1221,7 +1213,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       recipeSyncCancelledIds.add(msg.pluginId);
     }
     sendResponse({ ok: true });
-    return true;
+    return false;
   }
 
   if (msg.type === "SOTTLE_UPDATE_RECIPE_SCHEDULE") {
