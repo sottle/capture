@@ -359,7 +359,7 @@ function waitForTabComplete(tabId, timeoutMs = 20000, { triggerNavigate = null, 
     if (typeof triggerNavigate === "function") {
       Promise.resolve()
         .then(() => triggerNavigate())
-        .catch(() => done(false, "navigate_failed"));
+        .catch((err) => done(false, `navigate_failed: ${err?.message || String(err)}`));
     }
   });
 }
@@ -369,6 +369,16 @@ function navigateTabAndWait(tabId, url, timeoutMs = 20000) {
     minSettleMs: 600,
     triggerNavigate: () => chrome.tabs.update(tabId, { url }),
   });
+}
+
+async function isTabAlive(tabId) {
+  if (typeof tabId !== "number") return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return Boolean(tab && typeof tab.id === "number");
+  } catch {
+    return false;
+  }
 }
 
 async function ensureRecipeContentScriptOnTab(tabId) {
@@ -734,11 +744,42 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
     const navigateHydrationQueue = [];
     let remainingHydrationBudget = maxHydrations;
 
+    const openOrRecreateManagedTab = async (url) => {
+      // If the managed window is still alive, open a fresh tab in it; otherwise create a fresh unfocused popup window.
+      if (managedWindowId !== null) {
+        try {
+          await chrome.windows.get(managedWindowId);
+          const tab = await chrome.tabs.create({ url, active: true, windowId: managedWindowId });
+          if (tab?.id != null) {
+            managedTabId = tab.id;
+            managedBackgroundTabIds.add(managedTabId);
+            return await waitForTabComplete(managedTabId, 20000);
+          }
+        } catch {
+          managedWindowId = null;
+        }
+      }
+      const win = await chrome.windows.create({
+        url,
+        type: "popup",
+        focused: false,
+        width: 1120,
+        height: 860,
+      });
+      managedWindowId = win?.id ?? null;
+      managedTabId = win?.tabs?.[0]?.id ?? null;
+      if (managedTabId === null) {
+        return { ok: false, tabId: null, reason: "create_window_failed" };
+      }
+      managedBackgroundTabIds.add(managedTabId);
+      return await waitForTabComplete(managedTabId, 20000);
+    };
+
     const navigateAndWaitForCards = async (targetUrl, col) => {
       let switchedInPage = false;
 
       // Prefer natural in-page SPA tab click if the target collection's tab is already visible on the current page
-      if (targetUrl && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
+      if (targetUrl && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0 && (await isTabAlive(managedTabId))) {
         try {
           await ensureRecipeContentScriptOnTab(managedTabId);
           const clickRes = await chrome.tabs.sendMessage(managedTabId, {
@@ -746,6 +787,7 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
             envelope,
             collection: col,
           });
+          extLog("info", `recipe click-tab probe (${pluginId}/${col.id})`, { clickRes });
           if (clickRes?.clicked) {
             await sleepRecipe(randomInt(1400, 2400));
             const verify = await chrome.tabs.sendMessage(managedTabId, {
@@ -760,13 +802,26 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
               });
             }
           }
-        } catch {
-          // Fall back to direct URL navigation below
+        } catch (clickErr) {
+          extLog("info", `recipe click-tab fallback (${pluginId}/${col.id})`, {
+            error: clickErr?.message || String(clickErr),
+          });
         }
       }
 
       if (targetUrl && !switchedInPage) {
-        const navLoad = await navigateTabAndWait(managedTabId, targetUrl, 20000);
+        let navLoad;
+        if (await isTabAlive(managedTabId)) {
+          navLoad = await navigateTabAndWait(managedTabId, targetUrl, 20000);
+          // If Chrome closed/replaced the tab mid-navigation, automatically recover with a fresh tab
+          if (!navLoad.ok && (navLoad.reason === "tab_removed" || navLoad.reason === "tab_missing" || String(navLoad.reason || "").includes("No tab"))) {
+            extLog("warn", `recipe recovering missing tab (${pluginId}/${col.id})`, { reason: navLoad.reason, targetUrl });
+            navLoad = await openOrRecreateManagedTab(targetUrl);
+          }
+        } else {
+          extLog("warn", `recipe managed tab missing before nav (${pluginId}/${col.id}), reopening`, { targetUrl });
+          navLoad = await openOrRecreateManagedTab(targetUrl);
+        }
         if (!navLoad.ok) throw new Error(`Timed out loading ${col.label} (${navLoad.reason || "timeout"}).`);
         managedTabId = navLoad.tabId;
         managedBackgroundTabIds.add(managedTabId);
