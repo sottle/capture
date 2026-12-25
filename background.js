@@ -604,6 +604,9 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
 
   let managedWindowId = null;
   let managedTabId = null;
+  const ownedWindowIds = new Set();
+  const ownedTabIds = new Set();
+  const touchedTabIds = new Set();
   let totalScanned = 0;
   let totalAdded = 0;
   let totalUpdated = 0;
@@ -688,26 +691,115 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
       collections[0]?.url ||
       `https://${(envelope.domains || [])[0] || ""}/`;
 
-    const popupWin = await chrome.windows.create({
-      url: firstUrl,
-      type: "popup",
-      focused: false,
-      width: 1120,
-      height: 860,
-    });
-    managedWindowId = popupWin?.id ?? null;
-    managedTabId = popupWin?.tabs?.[0]?.id ?? null;
-    if (managedTabId === null) throw new Error("Unable to open sync window.");
-    managedBackgroundTabIds.add(managedTabId);
+    const findExistingTabForCollection = async (targetUrl, col) => {
+      try {
+        const patterns = getRecipeMatchPatterns(envelope);
+        if (patterns.length === 0) return null;
+        const tabs = await chrome.tabs.query({ url: patterns });
+        let targetOriginPath = "";
+        if (targetUrl) {
+          try {
+            const u = new URL(targetUrl);
+            targetOriginPath = `${u.origin}${u.pathname.replace(/\/+$/, "")}`.toLowerCase();
+          } catch {
+            // ignore
+          }
+        }
+        let colRegex = null;
+        if (col?.urlMatchRegex) {
+          try {
+            colRegex = new RegExp(col.urlMatchRegex);
+          } catch {
+            colRegex = null;
+          }
+        }
+        const candidates = tabs.filter((t) => {
+          if (!t || typeof t.id !== "number" || !t.url || ownedTabIds.has(t.id)) return false;
+          try {
+            const tu = new URL(t.url);
+            const tOriginPath = `${tu.origin}${tu.pathname.replace(/\/+$/, "")}`.toLowerCase();
+            if (targetOriginPath && tOriginPath === targetOriginPath) return true;
+          } catch {
+            // ignore
+          }
+          if (colRegex && colRegex.test(t.url)) return true;
+          return false;
+        });
+        if (candidates.length === 0) return null;
+        // Prefer an inactive tab first so we don't disturb what the user is actively viewing
+        return candidates.find((t) => !t.active) || candidates[0];
+      } catch {
+        return null;
+      }
+    };
 
-    const loadRes = await waitForTabComplete(managedTabId, 20000);
-    if (!loadRes.ok) throw new Error(`Timed out loading ${envelope.name}.`);
-    managedTabId = loadRes.tabId;
-    managedBackgroundTabIds.add(managedTabId);
+    const openOwnedPopupTab = async (url) => {
+      const prevOwnedWinId = managedWindowId !== null && ownedWindowIds.has(managedWindowId) ? managedWindowId : null;
+      const win = await chrome.windows.create({
+        url,
+        type: "popup",
+        focused: false,
+        width: 1120,
+        height: 860,
+      });
+      if (prevOwnedWinId !== null && prevOwnedWinId !== win?.id) {
+        ownedWindowIds.delete(prevOwnedWinId);
+        chrome.windows.remove(prevOwnedWinId).catch(() => {});
+      }
+      const winId = win?.id ?? null;
+      const tabId = win?.tabs?.[0]?.id ?? null;
+      if (winId !== null) ownedWindowIds.add(winId);
+      if (tabId === null) {
+        return { ok: false, tabId: null, reason: "create_window_failed" };
+      }
+      ownedTabIds.add(tabId);
+      managedWindowId = winId;
+      managedTabId = tabId;
+      managedBackgroundTabIds.add(tabId);
+      touchedTabIds.add(tabId);
+      return await waitForTabComplete(tabId, 20000);
+    };
 
-    await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
-    if (isCancelled()) throw new Error("Cancelled");
-    await ensureRecipeContentScriptOnTab(managedTabId);
+    const attachToExistingTab = async (tab, label) => {
+      managedTabId = tab.id;
+      managedBackgroundTabIds.add(tab.id);
+      touchedTabIds.add(tab.id);
+      extLog("info", `recipe reusing existing tab (${pluginId}/${label})`, { tabId: tab.id, url: tab.url });
+      if (tab.status !== "complete") {
+        await waitForTabComplete(tab.id, 15000);
+      }
+      await sleepRecipe(randomInt(500, 1000));
+      await ensureRecipeContentScriptOnTab(tab.id);
+    };
+
+    // Reuse an existing tab if the user already has the first collection open (avoids duplicate-tab-closer conflicts!)
+    const existingFirst = await findExistingTabForCollection(firstUrl, collections[0] || null);
+    if (existingFirst) {
+      await attachToExistingTab(existingFirst, collections[0]?.id || "entry");
+    } else {
+      let loadRes = await openOwnedPopupTab(firstUrl);
+      if (!loadRes.ok && loadRes.reason === "tab_removed") {
+        // Redirected URL (e.g. /i/bookmarks -> /i/history) may already be open and closed by a duplicate-tab closer
+        const afterDup = await findExistingTabForCollection(firstUrl, collections[0] || null);
+        if (afterDup) {
+          await attachToExistingTab(afterDup, collections[0]?.id || "entry");
+          loadRes = { ok: true, tabId: afterDup.id };
+        }
+      }
+      if (!loadRes.ok) {
+        throw new Error(
+          loadRes.reason === "tab_removed"
+            ? `Sync tab was closed externally (e.g. a duplicate-tab extension) while opening ${envelope.name}.`
+            : `Timed out loading ${envelope.name} (${loadRes.reason || "timeout"}).`
+        );
+      }
+      managedTabId = loadRes.tabId;
+      managedBackgroundTabIds.add(managedTabId);
+      touchedTabIds.add(managedTabId);
+      await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
+      if (isCancelled()) throw new Error("Cancelled");
+      await ensureRecipeContentScriptOnTab(managedTabId);
+    }
 
     // Resolve logged-in userId / handle when profile config is present
     let userId = null;
@@ -744,34 +836,28 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
     const navigateHydrationQueue = [];
     let remainingHydrationBudget = maxHydrations;
 
-    const openOrRecreateManagedTab = async (url) => {
-      // Popup windows only support a single tab, so always open a fresh unfocused popup window and clean up the old one.
-      const prevWinId = managedWindowId;
-      if (managedTabId !== null) managedBackgroundTabIds.delete(managedTabId);
-      const win = await chrome.windows.create({
-        url,
-        type: "popup",
-        focused: false,
-        width: 1120,
-        height: 860,
-      });
-      if (prevWinId !== null && prevWinId !== win?.id) {
-        chrome.windows.remove(prevWinId).catch(() => {});
-      }
-      managedWindowId = win?.id ?? null;
-      managedTabId = win?.tabs?.[0]?.id ?? null;
-      if (managedTabId === null) {
-        return { ok: false, tabId: null, reason: "create_window_failed" };
-      }
-      managedBackgroundTabIds.add(managedTabId);
-      return await waitForTabComplete(managedTabId, 20000);
-    };
-
     const navigateAndWaitForCards = async (targetUrl, col) => {
-      let switchedInPage = false;
+      let readyOnTarget = false;
 
-      // Prefer natural in-page SPA tab click if the target collection's tab is already visible on the current page
-      if (targetUrl && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0 && (await isTabAlive(managedTabId))) {
+      // 1. If the user already has this collection open in an existing tab, reuse it non-destructively!
+      //    This seamlessly works alongside duplicate-tab-closer extensions without ever closing the user's tab.
+      if (targetUrl) {
+        const existingTab = await findExistingTabForCollection(targetUrl, col);
+        if (existingTab) {
+          await attachToExistingTab(existingTab, col.id);
+          readyOnTarget = true;
+        }
+      }
+
+      // 2. Otherwise, if our current tab is an OWNED sync tab, try natural in-page SPA tab click first
+      if (
+        targetUrl &&
+        !readyOnTarget &&
+        ownedTabIds.has(managedTabId) &&
+        Array.isArray(col.tabTextMatches) &&
+        col.tabTextMatches.length > 0 &&
+        (await isTabAlive(managedTabId))
+      ) {
         try {
           await ensureRecipeContentScriptOnTab(managedTabId);
           const clickRes = await chrome.tabs.sendMessage(managedTabId, {
@@ -779,51 +865,62 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
             envelope,
             collection: col,
           });
-          extLog("info", `recipe click-tab probe (${pluginId}/${col.id})`, { clickRes });
           if (clickRes?.clicked) {
             await sleepRecipe(randomInt(1400, 2400));
-            const verify = await chrome.tabs.sendMessage(managedTabId, {
-              type: "SOTTLE_RECIPE_PING",
-              envelope,
-              collection: col,
-            });
-            if (verify?.activeCollection === col.id) {
-              switchedInPage = true;
-              extLog("info", `recipe switched collection in-page (${pluginId}/${col.id})`, {
-                href: verify?.href || null,
+            if (await isTabAlive(managedTabId)) {
+              const verify = await chrome.tabs.sendMessage(managedTabId, {
+                type: "SOTTLE_RECIPE_PING",
+                envelope,
+                collection: col,
               });
+              if (verify?.activeCollection === col.id) {
+                readyOnTarget = true;
+              }
             }
           }
-        } catch (clickErr) {
-          extLog("info", `recipe click-tab fallback (${pluginId}/${col.id})`, {
-            error: clickErr?.message || String(clickErr),
-          });
+        } catch {
+          // Fall through to URL navigation / existing-tab check below
         }
       }
 
-      if (targetUrl && !switchedInPage) {
+      // 3. Direct URL navigation (always on an OWNED tab — never navigate a user's reused tab away!)
+      if (targetUrl && !readyOnTarget) {
         let navLoad;
-        if (await isTabAlive(managedTabId)) {
+        if (ownedTabIds.has(managedTabId) && (await isTabAlive(managedTabId))) {
           navLoad = await navigateTabAndWait(managedTabId, targetUrl, 20000);
-          // If Chrome closed/replaced the tab mid-navigation, automatically recover with a fresh tab
-          if (!navLoad.ok && (navLoad.reason === "tab_removed" || navLoad.reason === "tab_missing" || String(navLoad.reason || "").includes("No tab"))) {
-            extLog("warn", `recipe recovering missing tab (${pluginId}/${col.id})`, { reason: navLoad.reason, targetUrl });
-            navLoad = await openOrRecreateManagedTab(targetUrl);
-          }
         } else {
-          extLog("warn", `recipe managed tab missing before nav (${pluginId}/${col.id}), reopening`, { targetUrl });
-          navLoad = await openOrRecreateManagedTab(targetUrl);
+          navLoad = await openOwnedPopupTab(targetUrl);
         }
-        if (!navLoad.ok) throw new Error(`Timed out loading ${col.label} (${navLoad.reason || "timeout"}).`);
-        managedTabId = navLoad.tabId;
-        managedBackgroundTabIds.add(managedTabId);
-        await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
-        if (isCancelled()) return { cardCount: 0, isEmptyState: false };
-        await ensureRecipeContentScriptOnTab(managedTabId);
+
+        // If a duplicate-tab closer removed our owned tab mid-navigation, attach to the existing tab it kept!
+        if (!navLoad.ok && (navLoad.reason === "tab_removed" || navLoad.reason === "tab_missing" || String(navLoad.reason || "").includes("No tab"))) {
+          const fallbackExisting = await findExistingTabForCollection(targetUrl, col);
+          if (fallbackExisting) {
+            await attachToExistingTab(fallbackExisting, col.id);
+            readyOnTarget = true;
+            navLoad = { ok: true, tabId: fallbackExisting.id };
+          }
+        }
+
+        if (!navLoad.ok) {
+          throw new Error(
+            navLoad.reason === "tab_removed"
+              ? `Sync tab was closed externally (e.g. a duplicate-tab extension) while opening ${col.label}.`
+              : `Timed out loading ${col.label} (${navLoad.reason || "timeout"}).`
+          );
+        }
+        if (!readyOnTarget) {
+          managedTabId = navLoad.tabId;
+          managedBackgroundTabIds.add(managedTabId);
+          touchedTabIds.add(managedTabId);
+          await sleepRecipe(randomInt(initialSettleMin, initialSettleMax));
+          if (isCancelled()) return { cardCount: 0, isEmptyState: false };
+          await ensureRecipeContentScriptOnTab(managedTabId);
+        }
       }
 
-      // If redirected to a shared history page with tabs, click matching tab when needed
-      if (!switchedInPage && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
+      // If redirected to a shared history page with tabs on an OWNED tab, click matching tab when needed
+      if (!readyOnTarget && ownedTabIds.has(managedTabId) && Array.isArray(col.tabTextMatches) && col.tabTextMatches.length > 0) {
         const prePing = await chrome.tabs.sendMessage(managedTabId, {
           type: "SOTTLE_RECIPE_PING",
           envelope,
@@ -1036,10 +1133,15 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
           phase: "hydrating",
           message: `Reading full post ${i + 1}/${batch.length}…`,
         });
-        const navLoad = await navigateTabAndWait(managedTabId, rec._meta.url, 18000);
+        // Always hydrate standalone detail pages in an OWNED tab so we never navigate a reused user tab away
+        const navLoad =
+          ownedTabIds.has(managedTabId) && (await isTabAlive(managedTabId))
+            ? await navigateTabAndWait(managedTabId, rec._meta.url, 18000)
+            : await openOwnedPopupTab(rec._meta.url);
         if (navLoad.ok) {
           managedTabId = navLoad.tabId;
           managedBackgroundTabIds.add(managedTabId);
+          touchedTabIds.add(managedTabId);
           await sleepRecipe(randomInt(1500, 2600));
           await ensureRecipeContentScriptOnTab(managedTabId);
           const dRes = await chrome.tabs.sendMessage(managedTabId, {
@@ -1142,11 +1244,15 @@ async function startRecipeCatchUp(pluginId, { reason = "manual" } = {}) {
     await flushExtensionLogs();
     return { ok: false, error: userError || "Cancelled", riskBlocked: isRiskBlocked };
   } finally {
-    if (managedTabId !== null) managedBackgroundTabIds.delete(managedTabId);
-    if (managedWindowId !== null) {
-      chrome.windows.remove(managedWindowId).catch(() => {});
-    } else if (managedTabId !== null) {
-      chrome.tabs.remove(managedTabId).catch(() => {});
+    for (const tid of touchedTabIds) {
+      managedBackgroundTabIds.delete(tid);
+    }
+    // Only close windows/tabs that Sottle Capture itself created — NEVER close a reused user tab!
+    for (const wid of ownedWindowIds) {
+      chrome.windows.remove(wid).catch(() => {});
+    }
+    for (const tid of ownedTabIds) {
+      chrome.tabs.remove(tid).catch(() => {});
     }
     activeRecipeSyncIds.delete(pluginId);
     recipeSyncCancelledIds.delete(pluginId);
