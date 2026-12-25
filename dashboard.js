@@ -49,7 +49,6 @@ const el = {
   railAgentDot: document.getElementById("railAgentDot"),
   railAgentText: document.getElementById("railAgentText"),
   navBookmarksBadge: document.getElementById("navBookmarksBadge"),
-  navXBadge: document.getElementById("navXBadge"),
   navPluginsBadge: document.getElementById("navPluginsBadge"),
   navCapturesBadge: document.getElementById("navCapturesBadge"),
   dashUpdateBanner: document.getElementById("dashUpdateBanner"),
@@ -77,18 +76,6 @@ const el = {
   skipExistingToggle: document.getElementById("skipExistingToggle"),
   importBookmarksBtn: document.getElementById("importBookmarksBtn"),
 
-  // X Sync
-  xLastSyncBadge: document.getElementById("xLastSyncBadge"),
-  xCatchUpBtn: document.getElementById("xCatchUpBtn"),
-  xStopCatchUpBtn: document.getElementById("xStopCatchUpBtn"),
-  xCatchUpProgress: document.getElementById("xCatchUpProgress"),
-  xScheduleMeta: document.getElementById("xScheduleMeta"),
-  xScheduleSelect: document.getElementById("xScheduleSelect"),
-  xQueueCard: document.getElementById("xQueueCard"),
-  xQueueLabel: document.getElementById("xQueueLabel"),
-  xFlushQueueBtn: document.getElementById("xFlushQueueBtn"),
-  xStatusToast: document.getElementById("xStatusToast"),
-
   // Site Plugins
   refreshRecipesBtn: document.getElementById("refreshRecipesBtn"),
   recipePluginsList: document.getElementById("recipePluginsList"),
@@ -112,7 +99,7 @@ const el = {
 // MARK: - Navigation
 
 function switchTab(tab) {
-  const valid = ["bookmarks", "xsync", "plugins", "captures", "settings"];
+  const valid = ["bookmarks", "plugins", "captures", "settings"];
   activeTabName = valid.includes(tab) ? tab : "bookmarks";
   for (const btn of document.querySelectorAll(".nav-item")) {
     btn.classList.toggle("active", btn.dataset.tab === activeTabName);
@@ -125,8 +112,6 @@ function switchTab(tab) {
   }
   if (activeTabName === "captures") {
     loadRecentCaptures();
-  } else if (activeTabName === "xsync") {
-    refreshXSyncPanel();
   } else if (activeTabName === "plugins") {
     refreshSitePluginsPanel({ syncBridge: true });
   }
@@ -230,7 +215,7 @@ async function refreshBridgeHealth({ force = false } = {}) {
     const arxivCount = counts.arxiv || 0;
     const xCount = counts.x || 0;
     const rednoteCount = counts.rednote || 0;
-    const totalCaptures = bmCount + arxivCount + rednoteCount;
+    const totalCaptures = bmCount + arxivCount + xCount + rednoteCount;
     el.navCapturesBadge.textContent = String(totalCaptures);
     if (typeof caps.captureRecipesCount === "number") {
       el.navPluginsBadge.textContent = String(caps.captureRecipesCount);
@@ -250,20 +235,22 @@ async function refreshBridgeHealth({ force = false } = {}) {
     // Reconnected from offline -> flush queued clips, refresh buttons & existing markers
     if (!wasConnected) {
       renderImportBar();
-      chrome.runtime.sendMessage({ type: "SOTTLE_FLUSH_QUEUE" }, () => {
-        if (activeTabName === "xsync") refreshXSyncPanel();
-      });
+      chrome.runtime.sendMessage({ type: "SOTTLE_FLUSH_QUEUE" });
       if (allBookmarks.length > 0 && !hasSyncedExistingBookmarks) {
         refreshExistingBookmarksOnly();
       }
       if (activeTabName === "captures") {
         loadRecentCaptures({ silent: true });
+      } else if (activeTabName === "plugins") {
+        refreshSitePluginsPanel({ syncBridge: true });
       }
     } else if (countsChanged) {
       if (activeTabName === "captures") {
         loadRecentCaptures({ silent: true });
       } else if (activeTabName === "bookmarks" && allBookmarks.length > 0 && !importingBookmarks) {
         refreshExistingBookmarksOnly();
+      } else if (activeTabName === "plugins") {
+        refreshSitePluginsPanel({ syncBridge: true });
       }
     } else if (activeTabName === "captures" && capturesHasPending) {
       loadRecentCaptures({ silent: true });
@@ -868,103 +855,6 @@ async function runBatchBookmarkImport() {
   }
 }
 
-// MARK: - Tab 2: X Sync
-
-let lastKnownXSyncState = null;
-
-function formatRemainingDuration(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return null;
-  const mins = Math.max(1, Math.round(ms / 60000));
-  if (mins >= 60) {
-    const hrs = mins / 60;
-    return `${hrs % 1 === 0 ? hrs.toFixed(0) : hrs.toFixed(1)}h`;
-  }
-  return `${mins}m`;
-}
-
-function renderXSyncState(state, schedule) {
-  if (state) lastKnownXSyncState = state;
-  const effectiveState = state ?? lastKnownXSyncState;
-  const running = Boolean(effectiveState?.running);
-  el.xCatchUpBtn.disabled = running || !bridgeConnected;
-  el.xCatchUpBtn.textContent = running ? "Syncing in background…" : "Sync Bookmarks & Likes";
-  el.xStopCatchUpBtn.classList.toggle("hidden", !running);
-
-  if (running) {
-    el.xCatchUpProgress.textContent = effectiveState.message || "Syncing…";
-    el.xCatchUpProgress.classList.remove("hidden");
-    el.xLastSyncBadge.textContent = "Syncing";
-    el.xLastSyncBadge.className = "badge warn";
-    el.navXBadge.textContent = "Syncing";
-  } else {
-    el.xCatchUpProgress.classList.add("hidden");
-    const lastRun = schedule?.lastRunAt || schedule?.lastCatchUpAt || effectiveState?.finishedAt || null;
-    const rel = lastRun ? relativeTimeShort(lastRun) : "";
-    if (rel) {
-      el.xLastSyncBadge.textContent = `Synced ${rel}`;
-      el.xLastSyncBadge.className = "badge ok";
-      el.navXBadge.textContent = rel;
-    } else {
-      el.xLastSyncBadge.textContent = "Ready";
-      el.xLastSyncBadge.className = "badge";
-      el.navXBadge.textContent = "Ready";
-    }
-  }
-
-  if (schedule) {
-    const cooldownMs = Number.isFinite(schedule.cooldownRemainingMs)
-      ? schedule.cooldownRemainingMs
-      : Number.isFinite(schedule.cooldownUntil)
-        ? Math.max(0, schedule.cooldownUntil - Date.now())
-        : 0;
-
-    if (cooldownMs > 0) {
-      const mins = Math.max(1, Math.ceil(cooldownMs / 60000));
-      el.xScheduleMeta.textContent = `Rate-limit cooldown: ~${mins}m remaining`;
-    } else if (!schedule.enabled || schedule.intervalMinutes === 0) {
-      el.xScheduleMeta.textContent = "Automatic background sync is off";
-    } else {
-      let remainingMs = Number.isFinite(schedule.remainingMs) ? schedule.remainingMs : null;
-      if (remainingMs === null && schedule.nextRunAt) {
-        const nextMs = typeof schedule.nextRunAt === "number" ? schedule.nextRunAt : Date.parse(schedule.nextRunAt);
-        if (Number.isFinite(nextMs)) {
-          remainingMs = Math.max(0, nextMs - Date.now());
-        }
-      }
-
-      if (schedule.due || (remainingMs !== null && remainingMs < 60_000)) {
-        el.xScheduleMeta.textContent = schedule.skipReason
-          ? `Next auto-sync pending (${schedule.skipReason})`
-          : "Next auto-sync due soon";
-      } else if (remainingMs !== null) {
-        const formatted = formatRemainingDuration(remainingMs);
-        el.xScheduleMeta.textContent = formatted
-          ? `Next auto-sync in ~${formatted}`
-          : `Every ${schedule.intervalMinutes >= 1440 ? "24h" : `${schedule.intervalMinutes / 60}h`}`;
-      } else {
-        el.xScheduleMeta.textContent = `Every ${schedule.intervalMinutes >= 1440 ? "24h" : `${schedule.intervalMinutes / 60}h`}`;
-      }
-    }
-  }
-}
-
-async function refreshXSyncPanel() {
-  const stored = await chrome.storage.local.get({
-    autoCatchUpIntervalMinutes: 360,
-    pendingQueue: [],
-    pendingWebClips: [],
-  });
-  el.xScheduleSelect.value = String(stored.autoCatchUpIntervalMinutes ?? 360);
-
-  const qCount = (stored.pendingQueue || []).length + (stored.pendingWebClips || []).length;
-  el.xQueueCard.classList.toggle("hidden", qCount === 0);
-  el.xQueueLabel.textContent = `${qCount} item${qCount === 1 ? "" : "s"} waiting for Sottle`;
-
-  chrome.runtime.sendMessage({ type: "SOTTLE_GET_CATCHUP_STATE" }, (res) => {
-    if (res) renderXSyncState(res.state, res.schedule);
-  });
-}
-
 // MARK: - Tab 3: Recent Captures
 
 async function loadRecentCaptures({ silent = false } = {}) {
@@ -1000,7 +890,9 @@ async function loadRecentCaptures({ silent = false } = {}) {
           ? "bookmarks"
           : activeCapturesSource === "arxiv"
             ? "papers"
-            : "RedNote notes";
+            : activeCapturesSource === "x"
+              ? "X posts"
+              : "RedNote notes";
       el.capturesList.innerHTML = `<div class="empty-state">No ${label} saved yet.</div>`;
       return;
     }
@@ -1136,31 +1028,7 @@ el.skipExistingToggle.addEventListener("change", () => {
 
 el.importBookmarksBtn.addEventListener("click", runBatchBookmarkImport);
 
-// X Sync controls
-el.xCatchUpBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "SOTTLE_START_CATCHUP" });
-  renderXSyncState({ running: true, message: "Opening X History in background…" }, null);
-});
-
-el.xStopCatchUpBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "SOTTLE_STOP_CATCHUP" });
-});
-
-el.xScheduleSelect.addEventListener("change", () => {
-  const minutes = parseInt(el.xScheduleSelect.value, 10) || 0;
-  chrome.runtime.sendMessage({ type: "SOTTLE_UPDATE_CATCHUP_SCHEDULE", minutes }, (res) => {
-    if (res?.schedule) renderXSyncState(null, res.schedule);
-  });
-});
-
-el.xFlushQueueBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "SOTTLE_FLUSH_QUEUE" }, () => {
-    refreshXSyncPanel();
-    refreshBridgeHealth({ force: true });
-  });
-});
-
-// MARK: - Tab 2B: Site Capture Plugins (Declarative Recipes)
+// MARK: - Tab 2: Site Capture Plugins (Declarative Recipes)
 
 function renderRecipePlugins(recipes) {
   el.navPluginsBadge.textContent = String((recipes || []).length);
@@ -1421,9 +1289,6 @@ el.saveBlacklistBtn.addEventListener("click", async () => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  if (changes.catchUpState || changes.pendingQueue || changes.pendingWebClips || changes.lastCatchUpAt) {
-    refreshXSyncPanel();
-  }
   if (changes.recipeSyncStates || changes.installedCaptureRecipes) {
     refreshSitePluginsPanel({ syncBridge: false });
   }
@@ -1459,7 +1324,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
   await refreshBridgeHealth({ force: true });
   await Promise.all([
     initBookmarksTab(),
-    refreshXSyncPanel(),
     refreshSitePluginsPanel({ syncBridge: bridgeConnected }),
   ]);
   startHealthPolling();

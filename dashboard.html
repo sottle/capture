@@ -43,18 +43,6 @@
             </span>
             <span id="navBookmarksBadge" class="nav-badge mono">—</span>
           </button>
-          <button class="nav-item" data-tab="xsync">
-            <span class="nav-left">
-              <span class="nav-icon" aria-hidden="true">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-                  <path d="M13.2 7.2a5.2 5.2 0 0 0-9.1-2.8L2.7 5.8M2.7 2.8v3h3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M2.8 8.8a5.2 5.2 0 0 0 9.1 2.8l1.4-1.4M13.3 13.2v-3h-3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </span>
-              <span>X Sync</span>
-            </span>
-            <span id="navXBadge" class="nav-badge mono">Ready</span>
-          </button>
           <button class="nav-item" data-tab="plugins">
             <span class="nav-left">
               <span class="nav-icon" aria-hidden="true">
@@ -178,58 +166,7 @@
         </div>
       </section>
 
-      <!-- TAB 2: X SYNC -->
-      <section id="tab-xsync" class="tab-panel single-col hidden">
-        <div class="panel-inner">
-          <div class="panel-head">
-            <h1 class="page-title">X Bookmarks &amp; Likes Sync</h1>
-            <span id="xLastSyncBadge" class="badge">Ready</span>
-          </div>
-
-          <div class="card">
-            <div class="card-row between">
-              <div>
-                <div class="card-title">Manual Catch-Up Sync</div>
-                <div class="muted">Opens a quiet background X tab with human-like pacing and incremental early-stop.</div>
-              </div>
-              <div class="btn-group">
-                <button id="xCatchUpBtn" class="btn primary">Sync Bookmarks &amp; Likes</button>
-                <button id="xStopCatchUpBtn" class="btn hidden">Stop</button>
-              </div>
-            </div>
-            <div id="xCatchUpProgress" class="info-strip mono hidden">Starting…</div>
-          </div>
-
-          <div class="card">
-            <div class="card-row between">
-              <div>
-                <div class="card-title">Automatic Schedule</div>
-                <div id="xScheduleMeta" class="muted mono">Checking schedule…</div>
-              </div>
-              <select id="xScheduleSelect">
-                <option value="0">Off</option>
-                <option value="180">Every 3 hours</option>
-                <option value="360" selected>Every 6 hours</option>
-                <option value="1440">Daily</option>
-              </select>
-            </div>
-          </div>
-
-          <div id="xQueueCard" class="card hidden">
-            <div class="card-row between">
-              <div>
-                <div class="card-title">Offline Pending Queue</div>
-                <div id="xQueueLabel" class="muted mono">0 queued</div>
-              </div>
-              <button id="xFlushQueueBtn" class="btn primary compact">Retry Now</button>
-            </div>
-          </div>
-
-          <div id="xStatusToast" class="info-strip hidden"></div>
-        </div>
-      </section>
-
-      <!-- TAB 2B: SITE PLUGINS (Declarative Capture Recipes from Sottle) -->
+      <!-- TAB 2: SITE PLUGINS (Declarative Capture Recipes from Sottle) -->
       <section id="tab-plugins" class="tab-panel single-col hidden">
         <div class="panel-inner">
           <div class="panel-head">
@@ -237,7 +174,7 @@
             <button id="refreshRecipesBtn" class="btn compact">Refresh from Sottle</button>
           </div>
           <div class="info-strip">
-            Install community or official Capture Plugins in <strong>Sottle → Settings → Plugins → Marketplace</strong>. Each plugin ships a pure JSON recipe (zero remote code) executed safely by Sottle Capture's built-in anti-risk engine.
+            Install official or community Capture Plugins (X, RedNote, and more) in <strong>Sottle → Settings → Plugins → Marketplace</strong>. Each plugin ships a pure JSON recipe (zero remote code, zero always-on page listeners).
           </div>
           <div id="recipePluginsList" class="recipes-list"></div>
         </div>
@@ -251,7 +188,8 @@
             <div class="btn-group">
               <div class="segmented" id="capturesSourceSwitch">
                 <button class="seg-btn active" data-cap-source="bookmark">Bookmarks</button>
-                <button class="seg-btn" data-cap-source="arxiv">arXiv Papers</button>
+                <button class="seg-btn" data-cap-source="arxiv">arXiv</button>
+                <button class="seg-btn" data-cap-source="x">X</button>
                 <button class="seg-btn" data-cap-source="rednote">RedNote</button>
               </div>
               <button id="refreshCapturesBtn" class="btn compact">Refresh</button>
